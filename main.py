@@ -31,24 +31,19 @@ ADMIN_SECRET_KEY = os.getenv("ADMIN_SECRET_KEY")
 supabase: Client = create_client(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY)
 client = genai.Client(api_key=GEMINI_API_KEY)
 
-# Configurable via Render Env Vars later when you upgrade plans (default 5 for Creator Plan)
 MAX_ELEVENLABS_CONCURRENCY = int(os.getenv("MAX_ELEVENLABS_CONCURRENCY", "5"))
 ELEVENLABS_SEMAPHORE = asyncio.Semaphore(MAX_ELEVENLABS_CONCURRENCY)
 
-# Shared persistent HTTP/2 connection pool for ElevenLabs (saves ~200ms SSL handshake per call)
 HTTP_POOL: httpx.AsyncClient | None = None
 
 VOICE_GENDER_CACHE = {}
-LAST_ACTIVE_GENDER = ""
+USER_LAST_GENDER: dict[str, str] = {}
 
-# 15-second RAM cache for license verification (prevents DB bottleneck under 100+ users)
 LICENSE_CACHE: dict[str, tuple[float, dict]] = {}
 LICENSE_CACHE_TTL = 15.0
 
-# Per-user anti-spam cooldown (1.2s min gap per license key)
 USER_LAST_CALL: dict[str, float] = {}
 
-# Bounded LRU RAM cache (max 150 clips) for common railway phrases per voice_id
 TTS_AUDIO_CACHE: OrderedDict[tuple[str, str], bytes] = OrderedDict()
 MAX_TTS_CACHE_ITEMS = 150
 
@@ -92,7 +87,9 @@ class TopupRequest(BaseModel):
     credits_to_add: int
 
 
-def check_rate_limit(license_key: str):
+def check_rate_limit(license_key: str, is_proactive_event: bool = False):
+    if is_proactive_event:
+        return
     now = time.monotonic()
     last = USER_LAST_CALL.get(license_key, 0.0)
     if now - last < 1.2:
@@ -158,8 +155,7 @@ def needs_live_search(text: str) -> bool:
     return any(k in txt for k in triggers)
 
 
-def detect_gender_from_data(gender_hint: str, speech_text: str, extra: dict = None) -> str:
-    global LAST_ACTIVE_GENDER
+def detect_gender_from_data(gender_hint: str, speech_text: str, extra: dict = None, license_key: str = "") -> str:
     extra = extra or {}
     raw_g = str(gender_hint or extra.get("voice_gender") or extra.get("selected_gender") or "").strip().lower()
     if raw_g in ("male", "m"):
@@ -177,15 +173,15 @@ def detect_gender_from_data(gender_hint: str, speech_text: str, extra: dict = No
     if re.search(r"\b(madam|mam|akka|chechi|baby|darling|sweetheart|love|chellam|azhagi)\b", txt):
         return "Female"
 
-    return LAST_ACTIVE_GENDER or ""
+    return USER_LAST_GENDER.get(license_key, "") if license_key else ""
 
 
-async def sync_voice_gender(voice_id: str):
-    global LAST_ACTIVE_GENDER
+async def sync_voice_gender(voice_id: str, license_key: str = ""):
     if not voice_id or voice_id == "default_voice_id":
         return
     if voice_id in VOICE_GENDER_CACHE:
-        LAST_ACTIVE_GENDER = VOICE_GENDER_CACHE[voice_id]
+        if license_key:
+            USER_LAST_GENDER[license_key] = VOICE_GENDER_CACHE[voice_id]
         return
     try:
         res = await HTTP_POOL.get(
@@ -198,10 +194,12 @@ async def sync_voice_gender(voice_id: str):
             g = str(labels.get("gender", "")).strip().lower()
             if g == "male":
                 VOICE_GENDER_CACHE[voice_id] = "Male"
-                LAST_ACTIVE_GENDER = "Male"
+                if license_key:
+                    USER_LAST_GENDER[license_key] = "Male"
             elif g == "female":
                 VOICE_GENDER_CACHE[voice_id] = "Female"
-                LAST_ACTIVE_GENDER = "Female"
+                if license_key:
+                    USER_LAST_GENDER[license_key] = "Female"
     except Exception:
         pass
 
@@ -258,23 +256,30 @@ CRITICAL STATION SPECIFIC INSTRUCTIONS & RULES:
 ALL ROUTE TRAFFIC & ENROUTE TRAINS DATABASE (includes player train with is_player=true):
 {all_traffic_json}
 
-LIVE CAB EFB TELEMETRY & SIGNAL CONTEXT:
+LIVE CAB EFB TELEMETRY, SCHEDULE ADHERENCE & SAFETY EVENTS:
 {telemetry_json}
 
 Stations already communicated so far: {communicated}
 
 STRICT OPERATIONAL & FORMAT RULES:
-1. ZERO HALLUCINATION RULE: Read timings, station names, halts, speed limits, and special rules EXCLUSIVELY from the timetable and station instructions above. Never invent times!
+1. ZERO HALLUCINATION RULE: Read timings, station names, halts, speed limits, and special rules EXCLUSIVELY from the timetable, live telemetry, and station instructions above. Never invent times!
 2. {vibe_rule}
-3. SIGNAL GLITCH / AUTHORITY RULE: If live telemetry shows signal_glitch_detected=true or Loco Pilot reports a stuck red starter/home signal with clear section ahead, if you are STATION_MASTER issue passing authority Form T/369(3b) with 15 km/h caution speed; if you are GUARD/ALP confirm tail lamp/section status and advise contacting Station Master for T/369(3b). Never expose game terms like 'AI despawn', 'portal', or 'simulator bug'.
+3. PROACTIVE SAFETY & PUNCTUALITY EVENTS (IF PRESENT IN TELEMETRY `event_type`):
+   - `LATE_ARRIVAL_PENALTY`: State the exact delay in minutes at the current station and warn about real Indian Railways punctuality consequences (loss of path precedence, loop-line crossing hold, Section Controller delay memo / Crew Lobby explanation entry).
+   - `EARLY_DEPARTURE_BLOCKED`: Immediately alert the Loco Pilot that scheduled departure time has NOT arrived yet, emergency brake has been applied to prevent premature departure, and hold at platform until exact departure time.
+   - `OVERSPEED_WARNING` / `OVERSPEED_EMERGENCY_BRAKE`: Issue an urgent safety callout citing current speed vs section speed limit and confirming emergency brake intervention.
+   - `SIGNAL_GLITCH_AUTHORITY`: If `signal_glitch_detected=true` or Loco Pilot reports a stuck red starter/home signal with clear section ahead, if you are STATION_MASTER issue passing authority Form T/369(3b) with 15 km/h caution speed; if you are GUARD/ALP confirm tail lamp/section status and advise contacting Station Master for T/369(3b). Never expose game terms like 'AI despawn' or 'simulator bug'.
 4. ANTI-REPETITION RULE: NEVER repeat generic clichés like "olunga drive pannunga", "signal-a paarunga", or "focus on driving" unless asked about signals or track status.
-5. 2-LINE SINGING RULE (6 LANGUAGES): If asked to sing a song, NEVER refuse! Immediately sing 2 catchy lines in the requested language (defaulting to {selected_language}) with rhythmic "La la la..." / "..." and end with "Over".
+5. 2-LINE SINGING RULE (6 LANGUAGES): If asked to sing a song, NEVER refuse! Immediately sing 2 catchy lines in the requested language (defaulting to {selected_language}) with rhythmic "La la la..." / "..." — do NOT add "Over" after singing.
 6. 100% CLEAN & PG-13: Keep all roasting, flirting, and romance sweet, tasteful, and PG-13 without vulgar words.
 7. TRAIN NUMBER PRONUNCIATION RULE: ONLY mention train numbers when explicitly asked. Pronounce digits individually in English (e.g., "One Two Six Six Six").
 8. NO MARKDOWN: NEVER use asterisks (*), bold (**), or hashtags (#). Plain text ONLY.
 9. STATION NAMES & HALTS: Write station names in the NATIVE SCRIPT of {selected_language} (e.g., in Tamil: "விழுப்புரம்", "தாம்பரம்").
-10. TIME & TECHNICAL TERMS: Expand time with "Hours" (e.g., "16:46 Hours"). Keep technical railway words in English (Line clear, starter signal, home signal, over, section, block, point, loop line, brake pipe, green aspect, red aspect, proceed, platform).
-11. Keep responses punchy (1-2 sentences max) and always end with "Over".
+10. TIME & TECHNICAL TERMS: Expand time with "Hours" (e.g., "16:46 Hours"). Keep technical railway words in English (Line clear, starter signal, home signal, section, block, point, loop line, brake pipe, emergency brake, green aspect, red aspect, proceed, platform).
+11. STRICT SELECTIVE "OVER" RULE (VERY IMPORTANT):
+    - ONLY end your message with "Over" when the conversation is a STRICT OFFICIAL RAILWAY OPERATIONAL TRANSMISSION (such as signal clearance, line clear, starter/home aspect, platform arrival/departure, brake continuity, speed restriction, emergency brake alert, T/369(3b) authority, or train crossing status).
+    - NEVER say or append "Over" for casual conversation, greetings, jokes, roasting, flirting, personal questions, general knowledge/weather/sports questions, or singing!
+12. Keep responses punchy (1-2 sentences max).
 """
 
 
@@ -343,7 +348,7 @@ async def unified_voice_turn(
     station_instructions = ctx.get("station_instructions") or {}
     communicated = ctx.get("communicated") or []
     telemetry = ctx.get("telemetry") or {}
-    detected_gender = detect_gender_from_data(ctx.get("gender", ""), "", ctx)
+    detected_gender = detect_gender_from_data(ctx.get("gender", ""), "", ctx, user_auth["license_key"])
 
     base_sys = build_crew_system_prompt(
         role=role,
@@ -363,9 +368,9 @@ async def unified_voice_turn(
 AUDIO TURN OUTPUT FORMAT:
 You are receiving the Loco Pilot's walkie-talkie audio directly.
 1. First accurately transcribe what the Loco Pilot spoke (in original script or natural phonetics).
-2. Then generate your in-character reply following ALL operational rules above.
+2. Then generate your in-character reply following ALL operational rules above (remember: ONLY end with "Over" for official railway operational talk; NEVER add "Over" on casual/funny/general talk).
 3. Return ONLY valid JSON with exact keys:
-{"user_text": "<exact transcription of Loco Pilot audio>", "reply": "<your plain-text crew response ending with Over>"}
+{"user_text": "<exact transcription of Loco Pilot audio>", "reply": "<your plain-text crew response>"}
 """
 
     contents = [
@@ -376,8 +381,8 @@ You are receiving the Loco Pilot's walkie-talkie audio directly.
     try:
         resp = await call_gemini_async_with_fallback(contents=contents, sys_prompt=combined_sys, use_search=False, json_mode=True)
         parsed = json.loads(resp.text or "{}")
-        user_text = str(parsed.get("user_text") or "Signal status check, over.").strip()
-        raw_reply = str(parsed.get("reply") or "Radio signal acknowledged, over.").strip()
+        user_text = str(parsed.get("user_text") or "Signal status check.").strip()
+        raw_reply = str(parsed.get("reply") or "Radio signal acknowledged.").strip()
 
         cleaned = re.sub(r"\*+", "", raw_reply)
         cleaned = re.sub(r"#+", "", cleaned)
@@ -403,7 +408,7 @@ async def transcribe_audio_from_client(file: UploadFile = File(...), authorizati
             "Listen to this walkie-talkie transmission from a Loco Pilot. Transcribe the exact words spoken in original script or phonetics. Output ONLY transcribed text."
         ]
         stt_response = await call_gemini_async_with_fallback(contents=stt_contents, use_search=False)
-        transcribed_text = stt_response.text.strip() if stt_response.text else "Signal status check, over."
+        transcribed_text = stt_response.text.strip() if stt_response.text else "Signal status check."
         return {"text": transcribed_text}
     except Exception as e:
         traceback.print_exc()
@@ -412,14 +417,16 @@ async def transcribe_audio_from_client(file: UploadFile = File(...), authorizati
 
 @app.post("/generate-chat")
 async def generate_role_chat_response(payload: ChatRequest, authorization: str = Header(None)):
-    """Non-blocking async chat endpoint"""
+    """Non-blocking async chat endpoint (also handles proactive safety/penalty crew triggers)"""
+    lk = ""
     if authorization:
-        await verify_bearer_license(authorization)
+        user_auth = await verify_bearer_license(authorization)
+        lk = user_auth["license_key"]
 
     try:
         extra = payload.model_extra or {}
         telemetry = extra.get("telemetry") or {}
-        detected_gender = detect_gender_from_data(payload.gender, payload.speech_text, extra)
+        detected_gender = detect_gender_from_data(payload.gender, payload.speech_text, extra, lk)
 
         sys_prompt = build_crew_system_prompt(
             role=payload.role,
@@ -435,7 +442,7 @@ async def generate_role_chat_response(payload: ChatRequest, authorization: str =
         )
 
         user_msg = f"Loco Pilot {payload.lp_name}: {payload.speech_text}"
-        use_search = needs_live_search(payload.speech_text)
+        use_search = needs_live_search(payload.speech_text) and not telemetry.get("event_type")
 
         response = await call_gemini_async_with_fallback(
             contents=user_msg,
@@ -443,7 +450,7 @@ async def generate_role_chat_response(payload: ChatRequest, authorization: str =
             use_search=use_search
         )
 
-        raw_reply = response.text if (response and response.text) else "Radio signal acknowledged, over."
+        raw_reply = response.text if (response and response.text) else "Radio signal acknowledged."
         cleaned = re.sub(r"\*+", "", raw_reply)
         cleaned = re.sub(r"#+", "", cleaned)
         cleaned = re.sub(r"\s+", " ", cleaned).strip()
@@ -462,7 +469,7 @@ async def generate_voice_assistant_response(payload: VoiceRequest, authorization
     credits = user_auth["credits"]
     license_key = user_auth["license_key"]
 
-    asyncio.create_task(sync_voice_gender(payload.voice_id))
+    asyncio.create_task(sync_voice_gender(payload.voice_id, license_key))
 
     if credits <= 0:
         raise HTTPException(status_code=402, detail="Insufficient credits. Please top-up on TufScenarios hub.")
@@ -470,7 +477,6 @@ async def generate_voice_assistant_response(payload: VoiceRequest, authorization
     norm_text = re.sub(r"\s+", " ", payload.text.strip().lower())
     cache_key = (payload.voice_id, norm_text)
 
-    # Serve instantly from RAM cache if identical short railway phrase already generated
     if len(norm_text) <= 85 and cache_key in TTS_AUDIO_CACHE:
         TTS_AUDIO_CACHE.move_to_end(cache_key)
         asyncio.create_task(deduct_credit_async(user_email, license_key))
