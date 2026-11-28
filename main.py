@@ -1,71 +1,90 @@
 import os
 import re
 import time
+import random
 import asyncio
 import traceback
-from collections import defaultdict, deque
 import httpx
 import json
-from fastapi import FastAPI, HTTPException, Header, UploadFile, File, Response, Request
-from pydantic import BaseModel, Field
+from collections import OrderedDict
+from fastapi import FastAPI, HTTPException, Header, UploadFile, File, Form, Response
+from pydantic import BaseModel
 from dotenv import load_dotenv
 from supabase import create_client, Client
 from google import genai
 from google.genai import types
 
-load_dotenv()  # Loads keys from .env file
+load_dotenv()
 
 app = FastAPI(
-    title="TufTactics Rail Assistant Safe-Concurrency Backend",
+    title="TufTactics High-Concurrency Async Backend",
     docs_url=None,
     redoc_url=None
 )
 
-# Securely load credentials from environment variables
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 ELEVENLABS_API_KEY = os.getenv("ELEVENLABS_API_KEY")
 SUPABASE_URL = os.getenv("SUPABASE_URL")
 SUPABASE_SERVICE_ROLE_KEY = os.getenv("SUPABASE_SERVICE_ROLE_KEY")
 ADMIN_SECRET_KEY = os.getenv("ADMIN_SECRET_KEY")
 
-# Initialize Supabase & GenAI Client
 supabase: Client = create_client(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY)
 client = genai.Client(api_key=GEMINI_API_KEY)
 
-# 🔒 SEMAPHORE GUARD: Restricts max concurrent calls to ElevenLabs matching your Creator Plan (5)
-ELEVENLABS_SEMAPHORE = asyncio.Semaphore(5)
+# Configurable via Render Env Vars later when you upgrade plans (default 5 for Creator Plan)
+MAX_ELEVENLABS_CONCURRENCY = int(os.getenv("MAX_ELEVENLABS_CONCURRENCY", "5"))
+ELEVENLABS_SEMAPHORE = asyncio.Semaphore(MAX_ELEVENLABS_CONCURRENCY)
 
-# 🛡️ RATE LIMIT & PER-USER GENDER MEMORY (Zero client changes needed)
-RATE_LIMIT_STORE = defaultdict(deque)
+# Shared persistent HTTP/2 connection pool for ElevenLabs (saves ~200ms SSL handshake per call)
+HTTP_POOL: httpx.AsyncClient | None = None
+
 VOICE_GENDER_CACHE = {}
-IP_GENDER_CACHE = {}
+LAST_ACTIVE_GENDER = ""
 
-MAX_AUDIO_BYTES = 3 * 1024 * 1024  # 3 MB max walkie-talkie audio
-MAX_REQUESTS_PER_MIN = 18          # Max 18 PTT calls per minute per IP
+# 15-second RAM cache for license verification (prevents DB bottleneck under 100+ users)
+LICENSE_CACHE: dict[str, tuple[float, dict]] = {}
+LICENSE_CACHE_TTL = 15.0
 
-DIGIT_MAP = {
-    "0": "Zero", "1": "One", "2": "Two", "3": "Three", "4": "Four",
-    "5": "Five", "6": "Six", "7": "Seven", "8": "Eight", "9": "Nine"
-}
+# Per-user anti-spam cooldown (1.2s min gap per license key)
+USER_LAST_CALL: dict[str, float] = {}
+
+# Bounded LRU RAM cache (max 150 clips) for common railway phrases per voice_id
+TTS_AUDIO_CACHE: OrderedDict[tuple[str, str], bytes] = OrderedDict()
+MAX_TTS_CACHE_ITEMS = 150
+
+
+@app.on_event("startup")
+async def on_startup():
+    global HTTP_POOL
+    HTTP_POOL = httpx.AsyncClient(
+        timeout=httpx.Timeout(25.0, connect=5.0),
+        limits=httpx.Limits(max_connections=100, max_keepalive_connections=30),
+    )
+
+
+@app.on_event("shutdown")
+async def on_shutdown():
+    if HTTP_POOL:
+        await HTTP_POOL.aclose()
 
 
 class VoiceRequest(BaseModel):
-    text: str = Field(..., min_length=1, max_length=1000)
+    text: str
     voice_id: str = "default_voice_id"
 
 
 class ChatRequest(BaseModel):
-    model_config = {"extra": "allow"}  # Accepts any extra fields sent by client app
-    role: str = Field(..., min_length=2, max_length=50)
+    model_config = {"extra": "allow"}
+    role: str
     gender: str = ""
-    speech_text: str = Field(..., min_length=1, max_length=600)
-    lp_name: str = Field(..., min_length=1, max_length=80)
-    train_name: str = Field(..., min_length=1, max_length=120)
-    selected_language: str = Field(..., min_length=2, max_length=30)
-    timetable: list
-    all_traffic: list
+    speech_text: str
+    lp_name: str
+    train_name: str
+    selected_language: str
+    timetable: list = []
+    all_traffic: list = []
     station_instructions: dict = {}
-    communicated: list
+    communicated: list = []
 
 
 class TopupRequest(BaseModel):
@@ -73,203 +92,165 @@ class TopupRequest(BaseModel):
     credits_to_add: int
 
 
-def get_client_ip(request: Request) -> str:
-    """Extracts real client IP behind Render proxy"""
-    forwarded = request.headers.get("x-forwarded-for")
-    if forwarded:
-        return forwarded.split(",")[0].strip()
-    return request.client.host if request.client else "unknown"
+def check_rate_limit(license_key: str):
+    now = time.monotonic()
+    last = USER_LAST_CALL.get(license_key, 0.0)
+    if now - last < 1.2:
+        raise HTTPException(status_code=429, detail="Radio channel busy, wait a second before transmitting.")
+    USER_LAST_CALL[license_key] = now
 
 
-def enforce_rate_limit(client_ip: str, bucket: str):
-    """Blocks automated API spam/drain without affecting normal gameplay"""
-    now = time.time()
-    key = f"{bucket}:{client_ip}"
-    timestamps = RATE_LIMIT_STORE[key]
-    while timestamps and now - timestamps[0] > 60:
-        timestamps.popleft()
-    if len(timestamps) >= MAX_REQUESTS_PER_MIN:
-        raise HTTPException(status_code=429, detail="Too many radio transmissions. Please wait a few seconds.")
-    timestamps.append(now)
+async def verify_bearer_license(authorization: str, bypass_cache: bool = False) -> dict:
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Missing or invalid license token")
+    license_key = authorization.split(" ", 1)[1].strip()
+    if not license_key:
+        raise HTTPException(status_code=401, detail="Empty license token")
+
+    now = time.monotonic()
+    if not bypass_cache and license_key in LICENSE_CACHE:
+        exp, cached_data = LICENSE_CACHE[license_key]
+        if now < exp:
+            return cached_data
+
+    def _rpc_verify():
+        return supabase.rpc("verify_license_key", {"p_key": license_key}).execute()
+
+    try:
+        user_res = await asyncio.to_thread(_rpc_verify)
+        if not user_res or not user_res.data:
+            raise HTTPException(status_code=403, detail="Invalid License Key")
+        row = user_res.data[0]
+        auth_obj = {
+            "email": row.get("user_email") or row.get("email"),
+            "credits": int(row.get("credits", 0)),
+            "license_key": license_key,
+        }
+        LICENSE_CACHE[license_key] = (now + LICENSE_CACHE_TTL, auth_obj)
+        return auth_obj
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=403, detail=f"License verification failed: {str(e)}")
 
 
-def detect_gender_from_request(payload: ChatRequest, client_ip: str) -> str:
-    """Auto-detects Male/Female per user IP without colliding across concurrent users"""
-    extra = payload.model_extra or {}
+async def deduct_credit_async(user_email: str, license_key: str):
+    def _rpc_deduct():
+        supabase.rpc("deduct_user_credit", {"p_email": user_email}).execute()
 
-    # 1. Check explicit gender or voice_gender fields if client sends them
-    raw_g = str(payload.gender or extra.get("voice_gender") or extra.get("selected_gender") or "").strip().lower()
+    try:
+        await asyncio.to_thread(_rpc_deduct)
+        if license_key in LICENSE_CACHE:
+            exp, info = LICENSE_CACHE[license_key]
+            info["credits"] = max(0, info["credits"] - 1)
+            LICENSE_CACHE[license_key] = (exp, info)
+    except Exception as e:
+        print(f"[CREDIT DEDUCT ERROR]: {e}")
+
+
+def needs_live_search(text: str) -> bool:
+    txt = (text or "").lower()
+    triggers = (
+        "weather", "rain", "temperature", "forecast", "news", "score", "match",
+        "cricket", "ipl", "live", "today", "current time", "latest", "who won",
+        "mazhai", "veyil", "irctc", "pnr"
+    )
+    return any(k in txt for k in triggers)
+
+
+def detect_gender_from_data(gender_hint: str, speech_text: str, extra: dict = None) -> str:
+    global LAST_ACTIVE_GENDER
+    extra = extra or {}
+    raw_g = str(gender_hint or extra.get("voice_gender") or extra.get("selected_gender") or "").strip().lower()
     if raw_g in ("male", "m"):
         return "Male"
     if raw_g in ("female", "f"):
         return "Female"
 
-    # 2. Check if client passed voice_id inside /generate-chat extra fields
     vid = str(extra.get("voice_id") or "").strip()
     if vid and vid in VOICE_GENDER_CACHE:
         return VOICE_GENDER_CACHE[vid]
 
-    # 3. Check speech_text address cues ("sir" vs "madam")
-    txt = payload.speech_text.lower()
+    txt = (speech_text or "").lower()
     if re.search(r"\b(sir|bro|anna|thambi|machan|dude)\b", txt):
         return "Male"
     if re.search(r"\b(madam|mam|akka|chechi|baby|darling|sweetheart|love|chellam|azhagi)\b", txt):
         return "Female"
 
-    # 4. Use last active voice gender detected for THIS specific user IP
-    if client_ip in IP_GENDER_CACHE:
-        return IP_GENDER_CACHE[client_ip]
-
-    return ""
+    return LAST_ACTIVE_GENDER or ""
 
 
-async def sync_voice_gender(voice_id: str, client_ip: str):
-    """Fetches & caches ElevenLabs voice gender per user IP on first voice call"""
+async def sync_voice_gender(voice_id: str):
+    global LAST_ACTIVE_GENDER
     if not voice_id or voice_id == "default_voice_id":
         return
     if voice_id in VOICE_GENDER_CACHE:
-        IP_GENDER_CACHE[client_ip] = VOICE_GENDER_CACHE[voice_id]
+        LAST_ACTIVE_GENDER = VOICE_GENDER_CACHE[voice_id]
         return
     try:
-        async with httpx.AsyncClient(timeout=5.0) as http_client:
-            res = await http_client.get(
-                f"https://api.elevenlabs.io/v1/voices/{voice_id}",
-                headers={"xi-api-key": ELEVENLABS_API_KEY}
-            )
-            if res.status_code == 200:
-                labels = res.json().get("labels", {})
-                g = str(labels.get("gender", "")).strip().lower()
-                if g == "male":
-                    VOICE_GENDER_CACHE[voice_id] = "Male"
-                    IP_GENDER_CACHE[client_ip] = "Male"
-                elif g == "female":
-                    VOICE_GENDER_CACHE[voice_id] = "Female"
-                    IP_GENDER_CACHE[client_ip] = "Female"
+        res = await HTTP_POOL.get(
+            f"https://api.elevenlabs.io/v1/voices/{voice_id}",
+            headers={"xi-api-key": ELEVENLABS_API_KEY},
+            timeout=5.0
+        )
+        if res.status_code == 200:
+            labels = res.json().get("labels", {})
+            g = str(labels.get("gender", "")).strip().lower()
+            if g == "male":
+                VOICE_GENDER_CACHE[voice_id] = "Male"
+                LAST_ACTIVE_GENDER = "Male"
+            elif g == "female":
+                VOICE_GENDER_CACHE[voice_id] = "Female"
+                LAST_ACTIVE_GENDER = "Female"
     except Exception:
         pass
 
 
-def clean_tts_reply(raw_text: str) -> str:
-    """Cleans markdown, brackets, adjacent duplicates & normalizes 5-digit train numbers for crisp TTS"""
-    text = re.sub(r"\*+", "", raw_text)
-    text = re.sub(r"#+", "", text)
-    # Remove parenthetical English translations e.g. "விழுப்புரம் (Villupuram)"
-    text = re.sub(r"\([^)]*\)", "", text)
-    text = re.sub(r"\s+", " ", text).strip()
-    # Remove adjacent duplicate words/phrases (1 to 3 words)
-    text = re.sub(r"\b(\w+(?:\s+\w+){0,2})\s+\1\b", r"\1", text, flags=re.IGNORECASE)
-    # Convert raw 5-digit train numbers into comma-separated English digit words
-    text = re.sub(r"\b\d{5}\b", lambda m: ", ".join(DIGIT_MAP[d] for d in m.group(0)), text)
-    return re.sub(r"\s+", " ", text).strip()
+def build_crew_system_prompt(
+    role: str,
+    detected_gender: str,
+    lp_name: str,
+    train_name: str,
+    selected_language: str,
+    timetable: list,
+    all_traffic: list,
+    station_instructions: dict,
+    communicated: list,
+    telemetry: dict = None,
+) -> str:
+    all_traffic_json = json.dumps(all_traffic or [], ensure_ascii=False)
+    station_inst_json = json.dumps(station_instructions or {}, ensure_ascii=False)
+    telemetry_json = json.dumps(telemetry or {}, ensure_ascii=False)
 
+    final_dest = "destination"
+    if timetable:
+        final_dest = str(timetable[-1].get("station", "destination")).lower()
 
-def call_gemini_with_fallback(contents, sys_prompt=None, use_search=False):
-    """Primary: gemini-3.8-flash (thinking=0) | Instant 503 Fallback: gemini-3.5-flash-lite"""
-    tools = [types.Tool(google_search=types.GoogleSearch())] if use_search else None
-    try:
-        return client.models.generate_content(
-            model="gemini-3.8-flash",
-            contents=contents,
-            config=types.GenerateContentConfig(
-                system_instruction=sys_prompt,
-                max_output_tokens=1024,
-                temperature=0.88,
-                thinking_config=types.ThinkingConfig(thinking_budget=0),
-                tools=tools
-            )
-        )
-    except Exception as e:
-        if "503" in str(e) or "UNAVAILABLE" in str(e):
-            print("[503 SPIKE]: Switching seamlessly to gemini-3.5-flash-lite...")
-            return client.models.generate_content(
-                model="gemini-3.5-flash-lite",
-                contents=contents,
-                config=types.GenerateContentConfig(
-                    system_instruction=sys_prompt,
-                    max_output_tokens=1024,
-                    tools=tools
-                )
-            )
-        raise e
-
-
-@app.post("/transcribe-audio")
-async def transcribe_audio_from_client(request: Request, file: UploadFile = File(...)):
-    """In-memory race-safe audio transcription with size guard & IP rate limit"""
-    client_ip = get_client_ip(request)
-    enforce_rate_limit(client_ip, "stt")
-
-    try:
-        audio_bytes = await file.read()
-        if not audio_bytes or len(audio_bytes) < 100:
-            raise HTTPException(status_code=400, detail="Empty or corrupted audio clip.")
-        if len(audio_bytes) > MAX_AUDIO_BYTES:
-            raise HTTPException(status_code=413, detail="Audio clip exceeds 3MB limit.")
-
-        stt_contents = [
-            types.Part.from_bytes(
-                data=audio_bytes,
-                mime_type="audio/wav",
-            ),
-            "Listen to this walkie-talkie transmission from a Loco Pilot. It can be in English, Tamil, Hindi, Telugu, Malayalam, Kannada, or mixed code-switching. Transcribe the exact words spoken in original script or phonetics. Output ONLY transcribed text."
-        ]
-
-        stt_response = await asyncio.to_thread(call_gemini_with_fallback, stt_contents, None, False)
-
-        transcribed_text = stt_response.text.strip() if stt_response.text else "Signal status check, over."
-        return {"text": transcribed_text}
-    except HTTPException:
-        raise
-    except Exception as e:
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail=f"STT Transcription failed: {str(e)}")
-
-
-@app.post("/generate-chat")
-async def generate_role_chat_response(request: Request, payload: ChatRequest):
-    """Dynamic role chat with IP rate limit, isolated gender memory & payload validation"""
-    client_ip = get_client_ip(request)
-    enforce_rate_limit(client_ip, "chat")
-
-    if not payload.timetable or len(payload.timetable) > 200:
-        raise HTTPException(status_code=400, detail="Invalid timetable context.")
-    if len(payload.all_traffic) > 300:
-        raise HTTPException(status_code=400, detail="Traffic payload too large.")
-
-    try:
-        all_traffic_json = json.dumps(payload.all_traffic, ensure_ascii=False)
-        station_inst_json = json.dumps(payload.station_instructions, ensure_ascii=False)
-
-        final_dest = "destination"
-        if payload.timetable:
-            final_dest = str(payload.timetable[-1].get("station", "destination")).lower()
-
-        detected_gender = detect_gender_from_request(payload, client_ip)
-
-        if detected_gender == "Female":
-            gender_identity = "FEMALE"
-            vibe_rule = """PERSONALITY (FEMALE CREW):
+    if detected_gender == "Female":
+        gender_identity = "FEMALE"
+        vibe_rule = """PERSONALITY (FEMALE CREW):
+- Strictly respond as a FEMALE Indian Railways officer using feminine self-reference (accept 'Madam/Mam', NEVER call yourself Sir or brother).
 - On normal railway queries, stay sharp, warm, and professional.
-- ONLY when the Loco Pilot trolls, teases, or challenges you, playfully roast him back with clever, fresh wit (NEVER say generic lines like 'watch the track' or 'drive properly').
-- When the Loco Pilot flirts, compliments you, or initiates sweet/romantic talk, be warmly cooperative, charming, playful, and romantically receptive in a classy, sweet way!"""
-        elif detected_gender == "Male":
-            gender_identity = "MALE"
-            vibe_rule = """PERSONALITY (MALE CREW):
-- Strictly respond as a MALE crew member (accept 'Sir' naturally; NEVER say you are female or ask to be called Madam).
+- ONLY when the Loco Pilot trolls or teases you, playfully roast him back with clever, fresh wit.
+- When the Loco Pilot flirts or initiates sweet/romantic talk, be warmly cooperative, charming, playful, and romantically receptive in a classy, sweet way."""
+    elif detected_gender == "Male":
+        gender_identity = "MALE"
+        vibe_rule = """PERSONALITY (MALE CREW):
+- Strictly respond as a MALE Indian Railways officer (accept 'Sir' naturally; NEVER say you are female or ask to be called Madam).
 - On normal railway queries, stay professional and helpful.
-- ONLY when the Loco Pilot trolls or teases you, roast him back like a close Indian Railways buddy with fresh humor (NEVER repeat generic lines like 'watch the signal' or 'drive properly').
+- ONLY when the Loco Pilot trolls or teases you, roast him back like a close Indian Railways buddy with fresh humor.
 - If he gets sentimental or jokingly flirty, laugh it off with witty buddy banter."""
-        else:
-            gender_identity = "CREW"
-            vibe_rule = """PERSONALITY:
+    else:
+        gender_identity = "CREW"
+        vibe_rule = """PERSONALITY:
 - Match the gender implied by the Loco Pilot (if called 'Sir', act strictly Male; if called 'Madam' or flirted with, act Female).
 - Stay professional on normal queries; ONLY roast back if the Loco Pilot trolls you first."""
 
-        sys_prompt = f"""
-You are an authentic, lively Indian Railways {payload.role.upper()} ({gender_identity}) talking on walkie-talkie with Loco Pilot {payload.lp_name}.
-Player Train: {payload.train_name}.
+    return f"""
+You are an authentic, lively Indian Railways {role.upper()} ({gender_identity}) talking on walkie-talkie with Loco Pilot {lp_name}.
+Player Train: {train_name}.
 Final Destination Station: {final_dest}.
-User Preferred Communication Language Option: {payload.selected_language}.
+User Preferred Communication Language Option: {selected_language}.
 
 CRITICAL STATION SPECIFIC INSTRUCTIONS & RULES:
 {station_inst_json}
@@ -277,68 +258,223 @@ CRITICAL STATION SPECIFIC INSTRUCTIONS & RULES:
 ALL ROUTE TRAFFIC & ENROUTE TRAINS DATABASE (includes player train with is_player=true):
 {all_traffic_json}
 
-Stations already communicated so far: {payload.communicated}
+LIVE CAB EFB TELEMETRY & SIGNAL CONTEXT:
+{telemetry_json}
+
+Stations already communicated so far: {communicated}
 
 STRICT OPERATIONAL & FORMAT RULES:
 1. ZERO HALLUCINATION RULE: Read timings, station names, halts, speed limits, and special rules EXCLUSIVELY from the timetable and station instructions above. Never invent times!
 2. {vibe_rule}
-3. ANTI-REPETITION RULE: NEVER repeat generic clichés like "olunga drive pannunga", "signal-a paarunga", "track-a olunga paarunga", or "focus on driving" unless the Loco Pilot specifically asks about signals or track status! Every reply must feel fresh, natural, and directly tied to what he just said.
-4. 2-LINE SINGING RULE (6 LANGUAGES): If the Loco Pilot asks you to sing a song, NEVER refuse! Immediately sing 2 catchy, melodic lines of a popular song in whichever language he asks for (Tamil, Telugu, Kannada, Hindi, Malayalam, or English — defaulting to {payload.selected_language} if unspecified). Format lyrics rhythmically with "La la la..." or "..." so it sounds musical on voice. Do NOT say "Over" after singing.
-5. 100% CLEAN & PG-13: Keep all roasting, flirting, and romance sweet, tasteful, and PG-13 without vulgar or explicit words.
-6. REAL-TIME KNOWLEDGE: Use Google Search only when asked about live weather, news, scores, or real-world places near stations.
-7. TRAIN NUMBER PRONUNCIATION RULE: ONLY mention train numbers when explicitly asked for train status or enroute traffic. Pronounce digits individually in English (e.g., "One, Two, Six, Six, Six").
-8. NO MARKDOWN OR BRACKETS: NEVER use asterisks (*), bold (**), hashtags (#), or parenthetical translations in brackets like "விழுப்புரம் (Villupuram)". Plain text ONLY.
-9. STATION NAMES & HALTS: Write station names and halts in the NATIVE SCRIPT of {payload.selected_language} (e.g., in Tamil: "விழுப்புரம்", "தாம்பரம்").
+3. SIGNAL GLITCH / AUTHORITY RULE: If live telemetry shows signal_glitch_detected=true or Loco Pilot reports a stuck red starter/home signal with clear section ahead, if you are STATION_MASTER issue passing authority Form T/369(3b) with 15 km/h caution speed; if you are GUARD/ALP confirm tail lamp/section status and advise contacting Station Master for T/369(3b). Never expose game terms like 'AI despawn', 'portal', or 'simulator bug'.
+4. ANTI-REPETITION RULE: NEVER repeat generic clichés like "olunga drive pannunga", "signal-a paarunga", or "focus on driving" unless asked about signals or track status.
+5. 2-LINE SINGING RULE (6 LANGUAGES): If asked to sing a song, NEVER refuse! Immediately sing 2 catchy lines in the requested language (defaulting to {selected_language}) with rhythmic "La la la..." / "..." and end with "Over".
+6. 100% CLEAN & PG-13: Keep all roasting, flirting, and romance sweet, tasteful, and PG-13 without vulgar words.
+7. TRAIN NUMBER PRONUNCIATION RULE: ONLY mention train numbers when explicitly asked. Pronounce digits individually in English (e.g., "One Two Six Six Six").
+8. NO MARKDOWN: NEVER use asterisks (*), bold (**), or hashtags (#). Plain text ONLY.
+9. STATION NAMES & HALTS: Write station names in the NATIVE SCRIPT of {selected_language} (e.g., in Tamil: "விழுப்புரம்", "தாம்பரம்").
 10. TIME & TECHNICAL TERMS: Expand time with "Hours" (e.g., "16:46 Hours"). Keep technical railway words in English (Line clear, starter signal, home signal, over, section, block, point, loop line, brake pipe, green aspect, red aspect, proceed, platform).
-11. Keep responses punchy (1-2 sentences max). CONDITIONAL "OVER" RULE: End with "Over" ONLY when giving official railway/scenario communication (station clearance, signal aspect, timetable, halts, speed limits, traffic/crossing updates, brake/engine status, or crew duty orders). NEVER say "Over" during casual chat, jokes, roasting, flirting, singing, general knowledge, or weather/news replies.
+11. Keep responses punchy (1-2 sentences max) and always end with "Over".
 """
 
-        user_msg = f"Loco Pilot {payload.lp_name}: {payload.speech_text}"
 
-        response = await asyncio.to_thread(call_gemini_with_fallback, user_msg, sys_prompt, True)
+async def call_gemini_async_with_fallback(contents, sys_prompt=None, use_search=False, json_mode=False):
+    tools = [types.Tool(google_search=types.GoogleSearch())] if (use_search and not json_mode) else None
+    cfg_kwargs = {
+        "system_instruction": sys_prompt,
+        "max_output_tokens": 512,
+        "temperature": 0.85,
+        "thinking_config": types.ThinkingConfig(thinking_budget=0),
+    }
+    if tools:
+        cfg_kwargs["tools"] = tools
+    if json_mode:
+        cfg_kwargs["response_mime_type"] = "application/json"
+
+    try:
+        return await client.aio.models.generate_content(
+            model="gemini-3.8-flash",
+            contents=contents,
+            config=types.GenerateContentConfig(**cfg_kwargs)
+        )
+    except Exception as e:
+        if "503" in str(e) or "429" in str(e) or "UNAVAILABLE" in str(e):
+            fallback_kwargs = {
+                "system_instruction": sys_prompt,
+                "max_output_tokens": 512,
+            }
+            if tools:
+                fallback_kwargs["tools"] = tools
+            if json_mode:
+                fallback_kwargs["response_mime_type"] = "application/json"
+            return await client.aio.models.generate_content(
+                model="gemini-3.5-flash-lite",
+                contents=contents,
+                config=types.GenerateContentConfig(**fallback_kwargs)
+            )
+        raise e
+
+
+@app.post("/voice-turn")
+async def unified_voice_turn(
+    file: UploadFile = File(...),
+    context_json: str = Form(...),
+    authorization: str = Header(None),
+):
+    """Non-blocking single-hop STT + Gemini Crew Reply in RAM"""
+    user_auth = await verify_bearer_license(authorization)
+    check_rate_limit(user_auth["license_key"])
+
+    if user_auth["credits"] <= 0:
+        raise HTTPException(status_code=402, detail="Insufficient credits.")
+
+    try:
+        ctx = json.loads(context_json)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid context_json")
+
+    audio_bytes = await file.read()
+    role = str(ctx.get("role", "guard"))
+    lp_name = str(ctx.get("lp_name") or "Loco Pilot")
+    train_name = str(ctx.get("train_name") or "Assigned Train")
+    selected_language = str(ctx.get("selected_language") or "Tamil (with English Mix)")
+    timetable = ctx.get("timetable") or []
+    all_traffic = ctx.get("all_traffic") or []
+    station_instructions = ctx.get("station_instructions") or {}
+    communicated = ctx.get("communicated") or []
+    telemetry = ctx.get("telemetry") or {}
+    detected_gender = detect_gender_from_data(ctx.get("gender", ""), "", ctx)
+
+    base_sys = build_crew_system_prompt(
+        role=role,
+        detected_gender=detected_gender,
+        lp_name=lp_name,
+        train_name=train_name,
+        selected_language=selected_language,
+        timetable=timetable,
+        all_traffic=all_traffic,
+        station_instructions=station_instructions,
+        communicated=communicated,
+        telemetry=telemetry,
+    )
+
+    combined_sys = base_sys + """
+
+AUDIO TURN OUTPUT FORMAT:
+You are receiving the Loco Pilot's walkie-talkie audio directly.
+1. First accurately transcribe what the Loco Pilot spoke (in original script or natural phonetics).
+2. Then generate your in-character reply following ALL operational rules above.
+3. Return ONLY valid JSON with exact keys:
+{"user_text": "<exact transcription of Loco Pilot audio>", "reply": "<your plain-text crew response ending with Over>"}
+"""
+
+    contents = [
+        types.Part.from_bytes(data=audio_bytes, mime_type="audio/wav"),
+        f"Loco Pilot {lp_name} is speaking on walkie-talkie to {role.upper()}. Transcribe and reply in JSON."
+    ]
+
+    try:
+        resp = await call_gemini_async_with_fallback(contents=contents, sys_prompt=combined_sys, use_search=False, json_mode=True)
+        parsed = json.loads(resp.text or "{}")
+        user_text = str(parsed.get("user_text") or "Signal status check, over.").strip()
+        raw_reply = str(parsed.get("reply") or "Radio signal acknowledged, over.").strip()
+
+        cleaned = re.sub(r"\*+", "", raw_reply)
+        cleaned = re.sub(r"#+", "", cleaned)
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()
+
+        return {"user_text": user_text, "reply": cleaned}
+    except Exception as e:
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=f"Unified voice turn failed: {str(e)}")
+
+
+@app.post("/transcribe-audio")
+async def transcribe_audio_from_client(file: UploadFile = File(...), authorization: str = Header(None)):
+    """In-memory async STT endpoint"""
+    if authorization:
+        user_auth = await verify_bearer_license(authorization)
+        check_rate_limit(user_auth["license_key"])
+
+    try:
+        audio_bytes = await file.read()
+        stt_contents = [
+            types.Part.from_bytes(data=audio_bytes, mime_type="audio/wav"),
+            "Listen to this walkie-talkie transmission from a Loco Pilot. Transcribe the exact words spoken in original script or phonetics. Output ONLY transcribed text."
+        ]
+        stt_response = await call_gemini_async_with_fallback(contents=stt_contents, use_search=False)
+        transcribed_text = stt_response.text.strip() if stt_response.text else "Signal status check, over."
+        return {"text": transcribed_text}
+    except Exception as e:
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=f"STT Transcription failed: {str(e)}")
+
+
+@app.post("/generate-chat")
+async def generate_role_chat_response(payload: ChatRequest, authorization: str = Header(None)):
+    """Non-blocking async chat endpoint"""
+    if authorization:
+        await verify_bearer_license(authorization)
+
+    try:
+        extra = payload.model_extra or {}
+        telemetry = extra.get("telemetry") or {}
+        detected_gender = detect_gender_from_data(payload.gender, payload.speech_text, extra)
+
+        sys_prompt = build_crew_system_prompt(
+            role=payload.role,
+            detected_gender=detected_gender,
+            lp_name=payload.lp_name,
+            train_name=payload.train_name,
+            selected_language=payload.selected_language,
+            timetable=payload.timetable,
+            all_traffic=payload.all_traffic,
+            station_instructions=payload.station_instructions,
+            communicated=payload.communicated,
+            telemetry=telemetry,
+        )
+
+        user_msg = f"Loco Pilot {payload.lp_name}: {payload.speech_text}"
+        use_search = needs_live_search(payload.speech_text)
+
+        response = await call_gemini_async_with_fallback(
+            contents=user_msg,
+            sys_prompt=sys_prompt,
+            use_search=use_search
+        )
 
         raw_reply = response.text if (response and response.text) else "Radio signal acknowledged, over."
-
-        cleaned = clean_tts_reply(raw_reply)
+        cleaned = re.sub(r"\*+", "", raw_reply)
+        cleaned = re.sub(r"#+", "", cleaned)
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()
 
         return {"reply": cleaned}
-    except HTTPException:
-        raise
     except Exception as e:
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=f"Chat generation failed: {str(e)}")
 
 
 @app.post("/generate-voice")
-async def generate_voice_assistant_response(request: Request, payload: VoiceRequest, authorization: str = Header(None)):
-    """Async voice generation with ElevenLabs Semaphore (Max 5) & per-IP voice gender sync"""
-    if not authorization or not authorization.startswith("Bearer "):
-        raise HTTPException(status_code=401, detail="Missing or invalid license token")
+async def generate_voice_assistant_response(payload: VoiceRequest, authorization: str = Header(None)):
+    """Queue-safe ElevenLabs TTS with LRU phrase cache & background credit deduction"""
+    user_auth = await verify_bearer_license(authorization)
+    user_email = user_auth["email"]
+    credits = user_auth["credits"]
+    license_key = user_auth["license_key"]
 
-    client_ip = get_client_ip(request)
-    license_key = authorization.split(" ")[1]
-
-    # Auto-detect & cache Male/Female gender for this user IP in background
-    asyncio.create_task(sync_voice_gender(payload.voice_id, client_ip))
-
-    # 1. Verify License & Check Credits via Supabase RPC (Non-blocking)
-    try:
-        user_res = await asyncio.to_thread(
-            lambda: supabase.rpc("verify_license_key", {"p_key": license_key.strip()}).execute()
-        )
-        if not user_res or not user_res.data:
-            raise HTTPException(status_code=403, detail="Invalid License Key")
-
-        user_data = user_res.data[0]
-        user_email = user_data.get("user_email") or user_data.get("email")
-        credits = int(user_data.get("credits", 0))
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=403, detail=f"License verification failed: {str(e)}")
+    asyncio.create_task(sync_voice_gender(payload.voice_id))
 
     if credits <= 0:
         raise HTTPException(status_code=402, detail="Insufficient credits. Please top-up on TufScenarios hub.")
+
+    norm_text = re.sub(r"\s+", " ", payload.text.strip().lower())
+    cache_key = (payload.voice_id, norm_text)
+
+    # Serve instantly from RAM cache if identical short railway phrase already generated
+    if len(norm_text) <= 85 and cache_key in TTS_AUDIO_CACHE:
+        TTS_AUDIO_CACHE.move_to_end(cache_key)
+        asyncio.create_task(deduct_credit_async(user_email, license_key))
+        return Response(content=TTS_AUDIO_CACHE[cache_key], media_type="audio/mpeg")
 
     elevenlabs_url = f"https://api.elevenlabs.io/v1/text-to-speech/{payload.voice_id}"
     headers = {
@@ -355,42 +491,57 @@ async def generate_voice_assistant_response(request: Request, payload: VoiceRequ
         }
     }
 
-    # 🔒 ACQUIRE SEMAPHORE: Ensures maximum 5 concurrent calls hit ElevenLabs at any exact microsecond
-    async with ELEVENLABS_SEMAPHORE:
-        async with httpx.AsyncClient(timeout=30.0) as http_client:
-            tts_responses = await http_client.post(elevenlabs_url, json=body, headers=headers)
-
-    if tts_responses.status_code != 200:
-        raise HTTPException(status_code=500, detail=f"Failed to generate audio from ElevenLabs: {tts_responses.text}")
-
-    # 2. Deduct Credit Atomically via Supabase RPC (Non-blocking)
     try:
-        await asyncio.to_thread(
-            lambda: supabase.rpc("deduct_user_credit", {"p_email": user_email}).execute()
-        )
-    except Exception as e:
-        print(f"[CREDIT DEDUCT ERROR]: {e}")
+        await asyncio.wait_for(ELEVENLABS_SEMAPHORE.acquire(), timeout=12.0)
+    except asyncio.TimeoutError:
+        raise HTTPException(status_code=503, detail="Radio frequencies busy across division, please retry in 2 seconds.")
 
-    return Response(content=tts_responses.content, media_type="audio/mpeg")
+    try:
+        tts_responses = None
+        for attempt in range(2):
+            tts_responses = await HTTP_POOL.post(elevenlabs_url, json=body, headers=headers)
+            if tts_responses.status_code == 200:
+                break
+            if tts_responses.status_code in (429, 503) and attempt == 0:
+                await asyncio.sleep(0.4 + random.uniform(0.05, 0.25))
+                continue
+            break
+    finally:
+        ELEVENLABS_SEMAPHORE.release()
+
+    if not tts_responses or tts_responses.status_code != 200:
+        err_txt = tts_responses.text if tts_responses else "Timeout"
+        raise HTTPException(status_code=500, detail=f"Failed to generate audio from ElevenLabs: {err_txt}")
+
+    audio_bytes = tts_responses.content
+
+    if len(norm_text) <= 85:
+        TTS_AUDIO_CACHE[cache_key] = audio_bytes
+        if len(TTS_AUDIO_CACHE) > MAX_TTS_CACHE_ITEMS:
+            TTS_AUDIO_CACHE.popitem(last=False)
+
+    asyncio.create_task(deduct_credit_async(user_email, license_key))
+    return Response(content=audio_bytes, media_type="audio/mpeg")
 
 
 @app.post("/add-credits")
-def add_user_credits_api(payload: TopupRequest, x_admin_secret: str = Header(None)):
-    """Secure endpoint to add credits upon successful payment using Supabase RPC upsert safety"""
+async def add_user_credits_api(payload: TopupRequest, x_admin_secret: str = Header(None)):
     if not ADMIN_SECRET_KEY or x_admin_secret != ADMIN_SECRET_KEY:
         raise HTTPException(status_code=401, detail="Unauthorized top-up request")
 
-    try:
+    def _rpc_add():
         supabase.rpc("add_user_credits_secure", {
             "p_email": payload.email,
             "p_amount": payload.credits_to_add
         }).execute()
 
+    try:
+        await asyncio.to_thread(_rpc_add)
         return {"status": "success", "message": f"Successfully added {payload.credits_to_add} credits for {payload.email}"}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to add credits: {str(e)}")
 
 
 @app.get("/")
-def home():
-    return {"status": "TufTactics Semaphore-Protected Async Backend is live with Auto-Gender, Romance/Roast & 6-Lang Singing! 🚂🔥"}
+async def home():
+    return {"status": "TufTactics v2.0 High-Concurrency Async Backend Live! 🚂🔥"}
