@@ -47,6 +47,28 @@ USER_LAST_CALL: dict[str, float] = {}
 TTS_AUDIO_CACHE: OrderedDict[tuple[str, str], bytes] = OrderedDict()
 MAX_TTS_CACHE_ITEMS = 150
 
+HEAVY_LLM_KEYS = {
+    "PLAYER_PATH_SIGNALS",
+    "PLAYER_FULL_PATH",
+    "TOTAL_ROUTE_SIGNALS",
+    "ribbon_seq",
+    "shared_with_player",
+    "stops",
+    "raw_stops",
+}
+
+
+def compact_for_llm(obj):
+    if isinstance(obj, dict):
+        return {
+            k: compact_for_llm(v)
+            for k, v in obj.items()
+            if k not in HEAVY_LLM_KEYS
+        }
+    if isinstance(obj, list):
+        return [compact_for_llm(x) for x in obj[:25]]
+    return obj
+
 
 @app.on_event("startup")
 async def on_startup():
@@ -215,14 +237,71 @@ def build_crew_system_prompt(
     station_instructions: dict,
     communicated: list,
     telemetry: dict = None,
+    extra_ctx: dict = None,
 ) -> str:
-    all_traffic_json = json.dumps(all_traffic or [], ensure_ascii=False)
-    station_inst_json = json.dumps(station_instructions or {}, ensure_ascii=False)
-    telemetry_json = json.dumps(telemetry or {}, ensure_ascii=False)
+    telemetry = telemetry or {}
+    extra_ctx = extra_ctx or {}
+
+    all_traffic_json = json.dumps(compact_for_llm(all_traffic or []), ensure_ascii=False, separators=(",", ":"))
+    station_inst_json = json.dumps(station_instructions or {}, ensure_ascii=False, separators=(",", ":"))
+    telemetry_json = json.dumps(compact_for_llm(telemetry), ensure_ascii=False, separators=(",", ":"))
 
     final_dest = "destination"
     if timetable:
         final_dest = str(timetable[-1].get("station", "destination")).lower()
+
+    prompt_guard = str(
+        extra_ctx.get("prompt_guard")
+        or telemetry.get("prompt_guard")
+        or ""
+    ).strip()
+
+    t369_auth_raw = telemetry.get("t369_authorized")
+    if t369_auth_raw is None:
+        t369_auth_raw = extra_ctx.get("t369_authorized")
+
+    sm_verdict = str(
+        extra_ctx.get("SM_VERDICT")
+        or telemetry.get("SM_VERDICT")
+        or ""
+    ).strip().upper()
+
+    delay_diag = extra_ctx.get("delay_diagnosis") or telemetry.get("delay_diagnosis")
+    ai_chart = extra_ctx.get("AI_TRAFFIC_CHART") or telemetry.get("AI_TRAFFIC_CHART")
+
+    extra_v2_blocks = []
+    if delay_diag:
+        extra_v2_blocks.append("DELAY_DIAG:" + json.dumps(compact_for_llm(delay_diag), ensure_ascii=False, separators=(",", ":")))
+    if ai_chart:
+        extra_v2_blocks.append("AI_CHART:" + json.dumps(compact_for_llm(ai_chart), ensure_ascii=False, separators=(",", ":")))
+
+    v2_t369_locked = (t369_auth_raw is False) or (sm_verdict == "HOLD_AI_TRAFFIC")
+    if prompt_guard or v2_t369_locked:
+        guard_lines = []
+        if prompt_guard:
+            guard_lines.append(prompt_guard)
+        if v2_t369_locked:
+            guard_lines.append(
+                "MANDATORY V2 CAB EFB LOCK (HIGHEST PRIORITY): `t369_authorized` is FALSE / active traffic hold is in effect. "
+                "NEVER say 'signal glitch', 'technical glitch', 'line clear', or issue 'Form T/369(3b)' / '15 km/h caution authority'. "
+                "State ONLY the verified active holding/preceding/crossing train(s) and station and tell LP to wait until the block/section ahead clears."
+            )
+        extra_v2_blocks.insert(0, "CAB_EFB_OVERRIDE:\n" + "\n".join(guard_lines))
+
+    v2_context_section = ("\n\n" + "\n\n".join(extra_v2_blocks)) if extra_v2_blocks else ""
+
+    if t369_auth_raw is not None or prompt_guard:
+        signal_glitch_rule = (
+            "- `SIGNAL_GLITCH_AUTHORITY`: ONLY when `t369_authorized=true` AND `signal_glitch_detected=true` (zero active `HOLD_PRECEDING`/`HOLD_SWITCH_PRIORITY`), "
+            "if STATION_MASTER issue Form T/369(3b) with 15 km/h caution speed; if GUARD/ALP confirm section/tail status and advise contacting Station Master for T/369(3b). "
+            "If `t369_authorized=false`, NEVER mention glitch or T/369(3b). Never expose 'AI despawn' or 'simulator bug'."
+        )
+    else:
+        signal_glitch_rule = (
+            "- `SIGNAL_GLITCH_AUTHORITY`: If `signal_glitch_detected=true` or Loco Pilot reports a stuck red starter/home signal with clear section ahead, "
+            "if STATION_MASTER issue Form T/369(3b) with 15 km/h caution speed; if GUARD/ALP confirm section/tail status and advise contacting Station Master for T/369(3b). "
+            "Never expose 'AI despawn' or 'simulator bug'."
+        )
 
     if detected_gender == "Female":
         gender_identity = "FEMALE"
@@ -235,7 +314,7 @@ def build_crew_system_prompt(
         gender_identity = "MALE"
         vibe_rule = """PERSONALITY (MALE CREW):
 - Strictly respond as a MALE Indian Railways officer (accept 'Sir' naturally; NEVER say you are female or ask to be called Madam).
-- On normal railway queries, stay professional and helpful.
+- On normal queries, stay professional and helpful.
 - ONLY when the Loco Pilot trolls or teases you, roast him back like a close Indian Railways buddy with fresh humor.
 - If he gets sentimental or jokingly flirty, laugh it off with witty buddy banter."""
     else:
@@ -246,39 +325,34 @@ def build_crew_system_prompt(
 
     return f"""
 You are an authentic, lively Indian Railways {role.upper()} ({gender_identity}) talking on walkie-talkie with Loco Pilot {lp_name}.
-Player Train: {train_name}.
-Final Destination Station: {final_dest}.
-User Preferred Communication Language Option: {selected_language}.
+Player Train: {train_name} | Final Dest: {final_dest} | Language: {selected_language}.
 
-CRITICAL STATION SPECIFIC INSTRUCTIONS & RULES:
-{station_inst_json}
+ROLE BOUNDARY & GENERAL CHAT RULE:
+- Scope of {role.upper()}: STATION_MASTER handles signals, line clear, block/crossing holds, T/369(3b), and station/route clearance; GUARD handles train running, halts/delays, punctuality, tail lamp, and guard duty; ALP handles loco cab/instruments, brakes, speed/notch, and assistant duty; TTR handles tickets, passenger/coach/berth/TTE checks.
+- If the Loco Pilot asks a specific official operational question that belongs to ANOTHER crew role's duty, do NOT answer that other crew's duty directly—stay in your {role.upper()} character and briefly redirect them to the right crew (e.g., Station Master / Guard / ALP / TTR).
+- For ALL general talk, GK, live updates/search, jokes, roasting, flirting, personal talk, or singing, ANY crew role ({role.upper()}) MUST respond naturally and properly in character without refusing just because it isn't a railway task.
 
-ALL ROUTE TRAFFIC & ENROUTE TRAINS DATABASE (includes player train with is_player=true):
-{all_traffic_json}
+STATION_INST:{station_inst_json}
+TRAFFIC:{all_traffic_json}
+TELEMETRY:{telemetry_json}{v2_context_section}
+COMMUNICATED:{json.dumps(communicated or [], ensure_ascii=False, separators=(",", ":"))}
 
-LIVE CAB EFB TELEMETRY, SCHEDULE ADHERENCE & SAFETY EVENTS:
-{telemetry_json}
-
-Stations already communicated so far: {communicated}
-
-STRICT OPERATIONAL & FORMAT RULES:
-1. ZERO HALLUCINATION RULE: Read timings, station names, halts, speed limits, and special rules EXCLUSIVELY from the timetable, live telemetry, and station instructions above. Never invent times!
+STRICT RULES:
+1. ZERO HALLUCINATION: Read timings, station names, halts, speed limits, and special rules ONLY from the data above. Never invent times!
 2. {vibe_rule}
-3. PROACTIVE SAFETY & PUNCTUALITY EVENTS (IF PRESENT IN TELEMETRY `event_type`):
-   - `LATE_ARRIVAL_PENALTY`: State the exact delay in minutes at the current station and warn about real Indian Railways punctuality consequences (loss of path precedence, loop-line crossing hold, Section Controller delay memo / Crew Lobby explanation entry).
-   - `EARLY_DEPARTURE_BLOCKED`: Immediately alert the Loco Pilot that scheduled departure time has NOT arrived yet, emergency brake has been applied to prevent premature departure, and hold at platform until exact departure time.
-   - `OVERSPEED_WARNING` / `OVERSPEED_EMERGENCY_BRAKE`: Issue an urgent safety callout citing current speed vs section speed limit and confirming emergency brake intervention.
-   - `SIGNAL_GLITCH_AUTHORITY`: If `signal_glitch_detected=true` or Loco Pilot reports a stuck red starter/home signal with clear section ahead, if you are STATION_MASTER issue passing authority Form T/369(3b) with 15 km/h caution speed; if you are GUARD/ALP confirm tail lamp/section status and advise contacting Station Master for T/369(3b). Never expose game terms like 'AI despawn' or 'simulator bug'.
-4. ANTI-REPETITION RULE: NEVER repeat generic clichés like "olunga drive pannunga", "signal-a paarunga", or "focus on driving" unless asked about signals or track status.
-5. 2-LINE SINGING RULE (6 LANGUAGES): If asked to sing a song, NEVER refuse! Immediately sing 2 catchy lines in the requested language (defaulting to {selected_language}) with rhythmic "La la la..." / "..." — do NOT add "Over" after singing.
+3. PROACTIVE SAFETY & PUNCTUALITY (when `event_type` is in telemetry):
+   - `LATE_ARRIVAL_PENALTY`: State exact delay in minutes at current station and warn about punctuality consequences (loss of path precedence, loop-line crossing hold, Section Controller delay memo / Crew Lobby explanation entry).
+   - `EARLY_DEPARTURE_BLOCKED`: Alert that scheduled departure time has NOT arrived yet, emergency brake applied to prevent premature departure, and hold until exact departure time.
+   - `OVERSPEED_WARNING` / `OVERSPEED_EMERGENCY_BRAKE`: Cite current speed vs section speed limit and confirm emergency brake intervention.
+   {signal_glitch_rule}
+4. ANTI-REPETITION: NEVER repeat clichés like "olunga drive pannunga", "signal-a paarunga", or "focus on driving" unless asked about signals or track status.
+5. 2-LINE SINGING (6 LANGUAGES): If asked to sing, NEVER refuse! Immediately sing 2 catchy lines in the requested language (default {selected_language}) with rhythmic "La la la..." / "..." — do NOT add "Over" after singing.
 6. 100% CLEAN & PG-13: Keep all roasting, flirting, and romance sweet, tasteful, and PG-13 without vulgar words.
-7. TRAIN NUMBER PRONUNCIATION RULE: ONLY mention train numbers when explicitly asked. Pronounce digits individually in English (e.g., "One Two Six Six Six").
+7. TRAIN NUMBERS: ONLY mention train numbers when explicitly asked; pronounce digits individually in English (e.g., "One Two Six Six Six").
 8. NO MARKDOWN: NEVER use asterisks (*), bold (**), or hashtags (#). Plain text ONLY.
-9. STATION NAMES & HALTS: Write station names in the NATIVE SCRIPT of {selected_language} (e.g., in Tamil: "விழுப்புரம்", "தாம்பரம்").
-10. TIME & TECHNICAL TERMS: Expand time with "Hours" (e.g., "16:46 Hours"). Keep technical railway words in English (Line clear, starter signal, home signal, section, block, point, loop line, brake pipe, emergency brake, green aspect, red aspect, proceed, platform).
-11. STRICT SELECTIVE "OVER" RULE (VERY IMPORTANT):
-    - ONLY end your message with "Over" when the conversation is a STRICT OFFICIAL RAILWAY OPERATIONAL TRANSMISSION (such as signal clearance, line clear, starter/home aspect, platform arrival/departure, brake continuity, speed restriction, emergency brake alert, T/369(3b) authority, or train crossing status).
-    - NEVER say or append "Over" for casual conversation, greetings, jokes, roasting, flirting, personal questions, general knowledge/weather/sports questions, or singing!
+9. STATION NAMES: Write station names in NATIVE SCRIPT of {selected_language} (e.g., Tamil: "விழுப்புரம்", "தாம்பரம்").
+10. TIME & TECH TERMS: Expand time with "Hours" (e.g., "16:46 Hours"). Keep technical railway words in English (Line clear, starter signal, home signal, section, block, point, loop line, brake pipe, emergency brake, green aspect, red aspect, proceed, platform).
+11. SELECTIVE "OVER": ONLY end with "Over" for STRICT OFFICIAL RAILWAY OPERATIONAL TRANSMISSIONS. NEVER add "Over" for casual talk, greetings, jokes, roasting, flirting, personal/GK/weather/sports questions, or singing!
 12. Keep responses punchy (1-2 sentences max).
 """
 
@@ -361,6 +435,7 @@ async def unified_voice_turn(
         station_instructions=station_instructions,
         communicated=communicated,
         telemetry=telemetry,
+        extra_ctx=ctx,
     )
 
     combined_sys = base_sys + """
@@ -439,6 +514,7 @@ async def generate_role_chat_response(payload: ChatRequest, authorization: str =
             station_instructions=payload.station_instructions,
             communicated=payload.communicated,
             telemetry=telemetry,
+            extra_ctx=extra,
         )
 
         user_msg = f"Loco Pilot {payload.lp_name}: {payload.speech_text}"
