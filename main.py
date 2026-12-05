@@ -699,9 +699,12 @@ def infer_emotion_style(text: str, base_style: str, cached_tone: str = "", lang_
     return "crisp, natural, lively Indian conversational pace"
 
 
-def _clamp_reply_for_tts(text: str, max_sentences: int = 2, max_chars: int = 240) -> str:
-    """Keep spoken replies concise (1-2 sentences, <=240 chars) so TTS cannot ramble."""
+def _clamp_reply_for_tts(text: str, max_sentences: int = 2, max_chars: int = 200) -> str:
+    """Keep spoken replies strictly clean dialogue (1-2 sentences, <=200 chars, zero stage cues)."""
     clean = re.sub(r"\*+|#+", "", str(text or ""))
+    # Strip echoed stage directions/brackets if LLM leaked any (preserve T/369(3b))
+    clean = re.sub(r"\[[^\]]*\]", " ", clean)
+    clean = re.sub(r"(?i)\b(?:voice[_\s]*style|tone|style|stage\s*direction)\s*:\s*[^.:\n]*[:.\n]?", " ", clean)
     clean = re.sub(r"\s+", " ", clean).strip()
     if not clean:
         return ""
@@ -732,7 +735,7 @@ def _trim_silence_and_gaps(seg: AudioSegment) -> AudioSegment:
         return seg
     first_i = active.index(True)
     last_i = len(active) - 1 - active[::-1].index(True)
-    start_i = max(0, first_i - 2)  # <= 80ms lead
+    start_i = max(0, first_i - 1)  # <= 40ms lead
     end_i = min(n_chunks - 1, last_i + 3)  # <= 120ms tail
 
     out = AudioSegment.empty()
@@ -744,7 +747,7 @@ def _trim_silence_and_gaps(seg: AudioSegment) -> AudioSegment:
             out += chunk
         else:
             silent_run += 1
-            if silent_run <= 6:  # cap mid-clip dead-air at ~240ms
+            if silent_run <= 5:  # cap mid-clip dead-air at ~200ms
                 out += chunk
     return out if len(out) > 0 else seg
 
@@ -943,21 +946,24 @@ async def call_gemini_with_fallback(contents, sys_prompt=None, use_search=False,
     raise last_err
 
 
+HARD_MAX_TTS_SECONDS = 10.0
+
+
 async def synthesize_tts_mp3_with_fallback(text: str, profile: dict[str, str], tone_hint: str = "", lang_hint: str = "") -> bytes:
-    tts_text = _clamp_reply_for_tts(text, max_sentences=2, max_chars=240)
+    tts_text = _clamp_reply_for_tts(text, max_sentences=2, max_chars=200)
     if not tts_text:
         tts_text = "Radio signal acknowledged."
-    short_cue = infer_emotion_style(tts_text, profile["base_style"], tone_hint, lang_hint)
-    style_cue = re.sub(r"\s+", " ", short_cue.replace(".", ",")).strip(" ,")
-    tts_prompt = f"Speak crisply with natural Indian cadence ({style_cue}): {tts_text}"
-    cache_key = (profile["gemini_voice"], re.sub(r"\s+", " ", tts_text.strip().lower()), tone_hint or "auto")
+    # Pass ONLY pure spoken dialogue text to Gemini TTS (zero prompt/instruction/style text in contents
+    # so the TTS model can never speak system/style instructions aloud).
+    tts_input = tts_text
+    cache_key = (profile["gemini_voice"], re.sub(r"\s+", " ", tts_text.strip().lower()), "pure")
 
     if len(tts_text) <= 95 and cache_key in TTS_AUDIO_CACHE:
         TTS_AUDIO_CACHE.move_to_end(cache_key)
         return TTS_AUDIO_CACHE[cache_key]
 
     word_count = len(tts_text.split())
-    max_normal_s = max(9.5, min(18.0, max(word_count * 0.65, len(tts_text) / 10.0) + 4.0))
+    max_normal_s = min(9.8, max(7.0, max(word_count * 0.55, len(tts_text) / 12.0) + 2.5))
 
     tts_config = types.GenerateContentConfig(
         response_modalities=["AUDIO"],
@@ -991,11 +997,10 @@ async def synthesize_tts_mp3_with_fallback(text: str, profile: dict[str, str], t
 
     try:
         for idx, tts_model in enumerate(models_to_try):
-            prompt_for_attempt = tts_prompt if idx == 0 else tts_text
             try:
                 tts_resp = await tts_client.aio.models.generate_content(
                     model=tts_model,
-                    contents=prompt_for_attempt,
+                    contents=tts_input,
                     config=tts_config,
                 )
                 raw_audio, mime_type = _extract_raw_audio(tts_resp)
@@ -1010,7 +1015,7 @@ async def synthesize_tts_mp3_with_fallback(text: str, profile: dict[str, str], t
                     break
                 print(
                     f"[TTS DURATION GUARD] {tts_model} produced bloated {cand_dur:.2f}s > {max_normal_s:.2f}s "
-                    f"for {len(tts_text)} chars; retrying bare text on {FALLBACK_TTS_MODEL}"
+                    f"for {len(tts_text)} chars; retrying on {FALLBACK_TTS_MODEL}"
                 )
                 if idx < len(models_to_try) - 1:
                     await asyncio.sleep(0.15)
@@ -1027,14 +1032,14 @@ async def synthesize_tts_mp3_with_fallback(text: str, profile: dict[str, str], t
         raise HTTPException(status_code=500, detail=f"Failed to generate audio from Gemini TTS: {last_err}")
 
     was_duration_capped = False
-    if best_dur_s > max_normal_s + 2.0:
+    if best_dur_s > HARD_MAX_TTS_SECONDS:
         was_duration_capped = True
-        print(f"[TTS DURATION CAP] Clamping outlier {best_dur_s:.2f}s -> {max_normal_s:.2f}s")
+        print(f"[TTS DURATION CAP] Hard-clamping outlier {best_dur_s:.2f}s -> {HARD_MAX_TTS_SECONDS:.2f}s")
         best_mp3, best_dur_s = await asyncio.to_thread(
-            _trim_and_encode_tts_mp3, best_mp3, "audio/mpeg", max_normal_s
+            _trim_and_encode_tts_mp3, best_mp3, "audio/mpeg", HARD_MAX_TTS_SECONDS
         )
 
-    if len(tts_text) <= 95 and (not was_duration_capped) and best_dur_s <= max_normal_s:
+    if len(tts_text) <= 95 and (not was_duration_capped) and best_dur_s <= HARD_MAX_TTS_SECONDS:
         TTS_AUDIO_CACHE[cache_key] = best_mp3
         if len(TTS_AUDIO_CACHE) > MAX_TTS_CACHE_ITEMS:
             TTS_AUDIO_CACHE.popitem(last=False)
@@ -1156,7 +1161,7 @@ async def v2_single_hop_voice_turn_audio(
 
 AUDIO TURN OUTPUT FORMAT:
 1. Accurately transcribe what the Loco Pilot spoke.
-2. Generate your in-character reply following ALL rules above.
+2. Generate your in-character spoken reply following ALL rules above (`reply` must contain ONLY pure spoken words—zero stage directions, zero brackets, zero system instructions).
 3. Provide a 5-to-8 word `voice_style` matching the exact emotional tone of your reply.
 4. Return ONLY valid JSON:
 {"user_text": "<transcription>", "reply": "<plain-text crew response>", "voice_style": "<5-8 word vocal tone>"}
