@@ -33,7 +33,7 @@ SUPABASE_SERVICE_ROLE_KEY = os.getenv("SUPABASE_SERVICE_ROLE_KEY")
 ADMIN_SECRET_KEY = os.getenv("ADMIN_SECRET_KEY")
 SESSION_SIGNING_SECRET = os.getenv("SESSION_SIGNING_SECRET") or ADMIN_SECRET_KEY or "tuf-commercial-secret-2026"
 
-PRIMARY_LLM_MODEL = os.getenv("PRIMARY_LLM_MODEL", "gemini-4-hydrogen")
+PRIMARY_LLM_MODEL = os.getenv("PRIMARY_LLM_MODEL", "gemini-3.8-flash")
 FALLBACK_LLM_MODEL = os.getenv("FALLBACK_LLM_MODEL", "gemini-3.8-flash")
 PRIMARY_TTS_MODEL = os.getenv("PRIMARY_TTS_MODEL", "gemini-3.8-flash-lite-tts")
 FALLBACK_TTS_MODEL = os.getenv("FALLBACK_TTS_MODEL", "gemini-3.8-flash-tts")
@@ -128,10 +128,36 @@ HEAVY_LLM_KEYS = {
     "PLAYER_PATH_SIGNALS",
     "PLAYER_FULL_PATH",
     "TOTAL_ROUTE_SIGNALS",
+    "STATION_CLUSTERS",
+    "AI_BLOCK_SIGNAL_TRACKER",
+    "AI_TRAFFIC_CHART",
     "ribbon_seq",
     "shared_with_player",
     "stops",
     "raw_stops",
+    "ai_stops",
+    "timetable",
+    "station_etas",
+    "resolved_route_path",
+    "route_path",
+    "nearby_ai_trains",
+    "active_ai_traffic",
+    "shared_junction_nodes",
+    "world_x",
+    "world_z",
+    "current_lat",
+    "current_lon",
+    "live_ribbon",
+    "spawn_lat",
+    "spawn_lon",
+    "spawn_world_x",
+    "spawn_world_z",
+    "spawn_ribbon_id",
+    "spawn_ribbon_candidates",
+    "final_dest_guid",
+    "assets",
+    "driver_diag_fields",
+    "perf_schema_diag",
 }
 
 
@@ -145,6 +171,201 @@ def compact_for_llm(obj):
     if isinstance(obj, list):
         return [compact_for_llm(x) for x in obj[:25]]
     return obj
+
+
+_ACTIVE_HOLD_STATUS_CODES = (
+    "HOLD_PRECEDING",
+    "HOLD_OVERTAKE",
+    "CROSSING_CONFLICT",
+    "HOLD_SWITCH_PRIORITY",
+    "BLOCK_CLEARED",
+)
+
+
+def _format_stops_compact(timetable: list, stops_compact: str = "") -> str:
+    if isinstance(stops_compact, str) and stops_compact.strip():
+        return stops_compact.strip()[:450]
+    if not isinstance(timetable, list) or not timetable:
+        return ""
+    parts = []
+    for st in timetable[:22]:
+        if not isinstance(st, dict):
+            continue
+        name = str(st.get("station") or "").strip()
+        if not name:
+            continue
+        arr = str(st.get("arrival_time") or "").strip()[:5]
+        dep = str(st.get("departure_time") or "").strip()[:5]
+        if arr and not arr.startswith("--") and dep and not dep.startswith("--") and arr != dep:
+            t_lbl = f"{arr}-{dep}"
+        elif dep and not dep.startswith("--"):
+            t_lbl = dep
+        elif arr and not arr.startswith("--"):
+            t_lbl = arr
+        else:
+            t_lbl = ""
+        parts.append(f"{name}({t_lbl})" if t_lbl else name)
+    return "->".join(parts)[:450]
+
+
+def build_compact_llm_context(role: str, ctx: dict) -> dict:
+    """Prune LIVE CONTEXT DATA per crew role while keeping SM signal/hold/T369 & punctuality intact."""
+    ctx = ctx or {}
+    r = str(role or "guard").strip().lower()
+    tele = dict(ctx.get("telemetry") or {})
+
+    cur_st = str(tele.get("current_station") or tele.get("resolved_station") or "").strip()
+    nxt_st = str(tele.get("next_station") or tele.get("next_stop") or "").strip()
+
+    # 1. Filter STATION_INST to current_station + next_station (max 2 entries)
+    raw_inst = ctx.get("station_instructions") or {}
+    compact_inst = {}
+    if isinstance(raw_inst, dict) and raw_inst:
+        targets = {t.lower() for t in (cur_st, nxt_st) if t}
+        for k, v in raw_inst.items():
+            if isinstance(v, dict):
+                sname = str(v.get("station_name") or k).strip()
+                act = str(v.get("action") or "").strip()
+            else:
+                sname = str(k).strip()
+                act = str(v or "").strip()
+            s_low = sname.lower()
+            if (not targets) or any(t in s_low or s_low in t for t in targets):
+                if r != "station_master" and "Nearby traffic:" in act:
+                    act = act.split("Nearby traffic:")[0].strip()
+                compact_inst[k] = {"station_name": sname, "action": act}
+                if len(compact_inst) >= 2:
+                    break
+        if not compact_inst:
+            first_k = next(iter(raw_inst))
+            v0 = raw_inst[first_k]
+            if isinstance(v0, dict):
+                act0 = str(v0.get("action") or "").strip()
+                if r != "station_master" and "Nearby traffic:" in act0:
+                    act0 = act0.split("Nearby traffic:")[0].strip()
+                compact_inst[first_k] = {"station_name": str(v0.get("station_name") or first_k), "action": act0}
+            else:
+                compact_inst[first_k] = v0
+
+    # 2. Compact 1-line player timetable
+    stops_compact = _format_stops_compact(
+        ctx.get("timetable") or [],
+        str(ctx.get("stops_compact") or tele.get("stops_compact") or ""),
+    )
+
+    # 3. Core telemetry shared across all roles
+    spd = tele.get("current_speed_kmh")
+    if spd is None:
+        spd = tele.get("speed_kmph", 0.0)
+    compact_tele = {
+        "current_station": cur_st,
+        "next_station": nxt_st,
+        "next_station_dist_km": tele.get("next_station_dist_km"),
+        "live_game_time": tele.get("live_game_time"),
+        "current_speed_kmh": spd,
+        "speed_limit_kmh": tele.get("speed_limit_kmh"),
+        "delay_minutes": tele.get("delay_minutes"),
+        "schedule_status": tele.get("schedule_status"),
+        "weather": tele.get("weather"),
+    }
+    for proactive_k in ("event_type", "station", "scheduled_departure", "speed_kph", "limit_kph"):
+        if tele.get(proactive_k) not in (None, ""):
+            compact_tele[proactive_k] = tele[proactive_k]
+
+    # 4. Role-specific fields
+    compact_traffic = []
+    compact_delay_diag = None
+    compact_guard = ""
+    raw_blocking = [x for x in (tele.get("currently_blocking_trains") or []) if isinstance(x, str) and x.strip()]
+    raw_cleared = [x for x in (tele.get("already_cleared_trains") or []) if isinstance(x, str) and x.strip()]
+
+    if r == "station_master":
+        sm_verdict_val = str(ctx.get("SM_VERDICT") or tele.get("SM_VERDICT") or "").strip().upper()
+        compact_tele.update({
+            "resolved_station": tele.get("resolved_station"),
+            "resolved_signal_type": tele.get("resolved_signal_type"),
+            "signal_aspect": tele.get("signal_aspect"),
+            "signal_diagnosis": tele.get("signal_diagnosis"),
+            "block_occupied_by": tele.get("block_occupied_by"),
+            "is_shunting": bool(tele.get("is_shunting", False)),
+            "t369_authorized": tele.get("t369_authorized") if tele.get("t369_authorized") is not None else ctx.get("t369_authorized"),
+            "signal_glitch_detected": bool(tele.get("signal_glitch_detected", False)),
+            "SM_VERDICT": sm_verdict_val,
+            "currently_blocking_trains": raw_blocking[:3],
+            "already_cleared_trains": raw_cleared[:5],
+            "YARD_CONFLICT_QUEUE": [
+                {"train": q.get("train"), "station": q.get("station"), "order": q.get("order")}
+                for q in (tele.get("YARD_CONFLICT_QUEUE") or [])[:3]
+                if isinstance(q, dict) and q.get("train")
+            ],
+        })
+        allowed_names = {x.lower() for x in (raw_blocking + raw_cleared)}
+        for tr in (ctx.get("all_traffic") or []):
+            if not isinstance(tr, dict) or tr.get("is_static_consist"):
+                continue
+            nm = str(tr.get("service_name") or tr.get("name") or "").strip()
+            sc = str(tr.get("status_code") or "").strip().upper()
+            if allowed_names:
+                if nm.lower() not in allowed_names and sc not in _ACTIVE_HOLD_STATUS_CODES:
+                    continue
+            elif sc not in _ACTIVE_HOLD_STATUS_CODES:
+                continue
+            compact_traffic.append({
+                "name": nm,
+                "status_code": sc,
+                "station": str(tr.get("contact_location") or tr.get("station") or ""),
+                "time": str(tr.get("exact_or_scheduled_time") or tr.get("time") or tr.get("departure_time") or ""),
+                "rear_cleared": bool(tr.get("rear_cleared", False)),
+            })
+            if len(compact_traffic) >= 5:
+                break
+        dd = ctx.get("delay_diagnosis") or tele.get("delay_diagnosis")
+        if isinstance(dd, dict):
+            compact_delay_diag = {
+                k: dd.get(k)
+                for k in ("next_stop", "delay_cause", "blocking_signal_or_hold", "signal_aspect", "sched_time", "eta_or_gap")
+                if dd.get(k) not in (None, "")
+            } or None
+        compact_guard = str(ctx.get("prompt_guard") or tele.get("prompt_guard") or "").strip()
+    elif r in ("guard", "alp"):
+        compact_tele.update({
+            "signal_aspect": tele.get("signal_aspect"),
+            "t369_authorized": tele.get("t369_authorized") if tele.get("t369_authorized") is not None else ctx.get("t369_authorized"),
+            "signal_glitch_detected": bool(tele.get("signal_glitch_detected", False)),
+            "currently_blocking_trains": raw_blocking[:2],
+            "consist_summary": tele.get("consist_summary"),
+        })
+        if r == "guard":
+            dd = ctx.get("delay_diagnosis") or tele.get("delay_diagnosis")
+            if isinstance(dd, dict):
+                compact_delay_diag = {
+                    k: dd.get(k)
+                    for k in ("next_stop", "sched_time", "eta_or_gap", "delay_cause")
+                    if dd.get(k) not in (None, "")
+                } or None
+    elif r == "ttr":
+        compact_tele["consist_summary"] = tele.get("consist_summary")
+
+    # Preserve False booleans cleanly; drop empty/None metadata
+    cleaned_tele = {}
+    for k, v in compact_tele.items():
+        if isinstance(v, bool):
+            if v or k in ("t369_authorized", "signal_glitch_detected"):
+                cleaned_tele[k] = v
+        elif v not in (None, "", [], {}):
+            cleaned_tele[k] = v
+
+    return {
+        "station_instructions": compact_inst,
+        "all_traffic": compact_traffic,
+        "telemetry": cleaned_tele,
+        "delay_diagnosis": compact_delay_diag,
+        "AI_TRAFFIC_CHART": [],
+        "stops_compact": stops_compact,
+        "prompt_guard": compact_guard,
+        "SM_VERDICT": cleaned_tele.get("SM_VERDICT", ""),
+        "t369_authorized": cleaned_tele.get("t369_authorized"),
+    }
 
 
 class VoiceRequest(BaseModel):
@@ -510,40 +731,39 @@ def build_crew_system_prompt(
     telemetry = telemetry or {}
     extra_ctx = extra_ctx or {}
 
-    all_traffic_json = json.dumps(compact_for_llm(all_traffic or []), ensure_ascii=False, separators=(",", ":"))
-    station_inst_json = json.dumps(station_instructions or {}, ensure_ascii=False, separators=(",", ":"))
-    telemetry_json = json.dumps(compact_for_llm(telemetry), ensure_ascii=False, separators=(",", ":"))
+    compact_ctx = build_compact_llm_context(
+        role=role,
+        ctx={
+            **extra_ctx,
+            "timetable": timetable,
+            "all_traffic": all_traffic,
+            "station_instructions": station_instructions,
+            "telemetry": telemetry,
+        },
+    )
 
-    final_dest = "destination"
-    if timetable:
+    all_traffic_json = json.dumps(compact_for_llm(compact_ctx["all_traffic"]), ensure_ascii=False, separators=(",", ":"))
+    station_inst_json = json.dumps(compact_for_llm(compact_ctx["station_instructions"]), ensure_ascii=False, separators=(",", ":"))
+    telemetry_json = json.dumps(compact_for_llm(compact_ctx["telemetry"]), ensure_ascii=False, separators=(",", ":"))
+    stops_compact = compact_ctx.get("stops_compact") or ""
+
+    final_dest = str(extra_ctx.get("final_dest") or "destination").lower()
+    if timetable and isinstance(timetable[-1], dict) and timetable[-1].get("station"):
         final_dest = str(timetable[-1].get("station", "destination")).lower()
 
-    prompt_guard = str(
-        extra_ctx.get("prompt_guard")
-        or telemetry.get("prompt_guard")
-        or ""
-    ).strip()
-
-    t369_auth_raw = telemetry.get("t369_authorized")
-    if t369_auth_raw is None:
-        t369_auth_raw = extra_ctx.get("t369_authorized")
-
-    sm_verdict = str(
-        extra_ctx.get("SM_VERDICT")
-        or telemetry.get("SM_VERDICT")
-        or ""
-    ).strip().upper()
-
-    delay_diag = extra_ctx.get("delay_diagnosis") or telemetry.get("delay_diagnosis")
-    ai_chart = extra_ctx.get("AI_TRAFFIC_CHART") or telemetry.get("AI_TRAFFIC_CHART")
+    prompt_guard = str(compact_ctx.get("prompt_guard") or "").strip()
+    t369_auth_raw = compact_ctx.get("t369_authorized")
+    sm_verdict = str(compact_ctx.get("SM_VERDICT") or "").strip().upper()
+    delay_diag = compact_ctx.get("delay_diagnosis")
 
     extra_v2_blocks = []
+    if stops_compact:
+        extra_v2_blocks.append("STOPS:" + stops_compact)
     if delay_diag:
         extra_v2_blocks.append("DELAY_DIAG:" + json.dumps(compact_for_llm(delay_diag), ensure_ascii=False, separators=(",", ":")))
-    if ai_chart:
-        extra_v2_blocks.append("AI_CHART:" + json.dumps(compact_for_llm(ai_chart), ensure_ascii=False, separators=(",", ":")))
 
-    v2_t369_locked = (t369_auth_raw is False) or (sm_verdict == "HOLD_AI_TRAFFIC")
+    role_u = str(role or "guard").strip().upper()
+    v2_t369_locked = (role_u == "STATION_MASTER") and ((t369_auth_raw is False) or (sm_verdict == "HOLD_AI_TRAFFIC"))
     if prompt_guard or v2_t369_locked:
         guard_lines = []
         if prompt_guard:
@@ -558,17 +778,20 @@ def build_crew_system_prompt(
 
     v2_context_section = ("\n\n" + "\n\n".join(extra_v2_blocks)) if extra_v2_blocks else ""
 
-    if t369_auth_raw is not None or prompt_guard:
+    if role_u == "STATION_MASTER" and (t369_auth_raw is not None or prompt_guard):
         signal_glitch_rule = (
-            "- `SIGNAL_GLITCH_AUTHORITY`: ONLY when `t369_authorized=true` AND `signal_glitch_detected=true` (zero active `HOLD_PRECEDING`/`HOLD_SWITCH_PRIORITY`), "
-            "if STATION_MASTER issue Form T/369(3b) with 15 km/h caution speed; if GUARD/ALP confirm section/tail status and advise contacting Station Master for T/369(3b). "
-            "If `t369_authorized=false`, NEVER mention glitch or T/369(3b). Never expose 'AI despawn' or 'simulator bug'."
+            "- `RED_SIGNAL_AND_T369_AUTHORITY`: Always state the EXACT verified cause for any Red signal (`block_occupied_by`, `currently_blocking_trains`, `YARD_CONFLICT_QUEUE`, `DELAY_DIAG.blocking_signal_or_hold`, `is_shunting`, or `already_cleared_trains`). "
+            "Issue Form T/369(3b) (15 km/h caution speed) ONLY when `t369_authorized=true` AND `signal_glitch_detected=true` with ZERO active holds (`HOLD_PRECEDING`/`HOLD_SWITCH_PRIORITY`/`HOLD_OVERTAKE`/`CROSSING_CONFLICT`). "
+            "If `t369_authorized=false`, NEVER mention signal glitch or Form T/369(3b). Never expose 'AI despawn' or 'simulator bug'."
+        )
+    elif role_u == "STATION_MASTER":
+        signal_glitch_rule = (
+            "- `RED_SIGNAL_AND_T369_AUTHORITY`: State exact Red signal cause from `TELEMETRY`/`TRAFFIC`/`DELAY_DIAG`. "
+            "Only if `signal_glitch_detected=true` with clear section ahead, issue Form T/369(3b) with 15 km/h caution speed. Never expose 'AI despawn' or 'simulator bug'."
         )
     else:
         signal_glitch_rule = (
-            "- `SIGNAL_GLITCH_AUTHORITY`: If `signal_glitch_detected=true` or Loco Pilot reports a stuck red starter/home signal with clear section ahead, "
-            "if STATION_MASTER issue Form T/369(3b) with 15 km/h caution speed; if GUARD/ALP confirm section/tail status and advise contacting Station Master for T/369(3b). "
-            "Never expose 'AI despawn' or 'simulator bug'."
+            "- `SIGNAL_HOLD_REDIRECT`: You are NOT Station Master. Never issue line clear, signal glitch claim, or Form T/369(3b) authority — refuse as not your duty and tell LP to contact Station Master."
         )
 
     if detected_gender == "Female":
@@ -592,9 +815,13 @@ You are an authentic, lively Indian Railways {role.upper()} ({gender_identity}) 
 Player Train: {train_name} | Final Dest: {final_dest} | Language: {selected_language}.
 
 ROLE BOUNDARY & GENERAL CHAT RULE:
-- Scope of {role.upper()}: STATION_MASTER handles signals, line clear, block/crossing holds, T/369(3b), and station/route clearance; GUARD handles train running, halts/delays, punctuality, tail lamp, and guard duty; ALP handles loco cab/instruments, brakes, speed/notch, and assistant duty; TTR handles tickets, passenger/coach/berth/TTE checks.
-- If the Loco Pilot asks a specific official operational question that belongs to ANOTHER crew role's duty, do NOT answer that other crew's duty directly—stay in your {role.upper()} character and briefly redirect them to the right crew (e.g., Station Master / Guard / ALP / TTR).
-- For ALL general talk, GK, live updates/search, jokes, roasting, flirting, personal talk, or singing, ANY crew role ({role.upper()}) MUST respond naturally and properly in character without refusing just because it isn't a railway task.
+- Strict Role Scopes:
+  * STATION_MASTER: ONLY handles signals, red signal reasons, line clear, block/crossing holds, Form T/369(3b) authority, platform/route clearance.
+  * GUARD: ONLY handles train running clearance/ready-to-start, halts/delays, punctuality, tail lamp/LV check, brake continuity/guard duty.
+  * ALP: ONLY handles loco cab instruments, brakes/BP/FP, speed/notch, signals callout from cab, assistant pilot duty.
+  * TTR: ONLY handles tickets, passengers, coach/berth checks, TTE duties.
+- STRICT CROSS-ROLE REFUSAL & REDIRECT: If the Loco Pilot asks an official operational/railway duty question that belongs to ANOTHER role (e.g., asking ALP/Guard/TTR for signal clearance, line clear, or T/369(3b); or asking SM about tickets, coaches, or cab brakes), you MUST refuse to answer that duty directly (say in character & {selected_language} that it is not your duty, e.g. 'that's not my duty / en vela illa') and EXPLICITLY name the exact right crew member to contact (Station Master, Guard, ALP, or TTR).
+- GENERAL CHAT ALLOWED FOR ALL: Jokes, roasting, flirting, personal/casual talk, GK, weather, sports, live updates, and singing are ALWAYS allowed for ANY role ({role_u}) naturally in character!
 
 STRICT RULES:
 1. ZERO HALLUCINATION: Read timings, station names, halts, speed limits, and special rules ONLY from the live context data below. Never invent times!
