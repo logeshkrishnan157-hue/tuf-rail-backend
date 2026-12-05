@@ -1,10 +1,9 @@
 fastapi
 uvicorn
-requests
 pydantic
 python-dotenv
 supabase
 google-genai
-google-generativeai
 python-multipart
 httpx
+pydub
