@@ -656,6 +656,8 @@ async def call_gemini_with_fallback(contents, sys_prompt=None, use_search=False,
 
 async def synthesize_tts_mp3_with_fallback(text: str, profile: dict[str, str], tone_hint: str = "", lang_hint: str = "") -> bytes:
     style_prompt = infer_emotion_style(text, profile["base_style"], tone_hint, lang_hint)
+    style_cue = re.sub(r"\s+", " ", style_prompt.replace(".", ",")).strip(" ,")
+    tts_prompt = f"Speak in an authentic Indian Railways walkie-talkie tone ({style_cue}): {text}"
     cache_key = (profile["gemini_voice"], re.sub(r"\s+", " ", text.strip().lower()), tone_hint or "auto")
 
     if len(text) <= 95 and cache_key in TTS_AUDIO_CACHE:
@@ -669,9 +671,6 @@ async def synthesize_tts_mp3_with_fallback(text: str, profile: dict[str, str], t
                 prebuilt_voice_config=types.PrebuiltVoiceConfig(
                     voice_name=profile["gemini_voice"]
                 )
-            ),
-            speech_metadata=types.SpeechMetadata(
-                style=style_prompt
             )
         )
     )
@@ -690,7 +689,7 @@ async def synthesize_tts_mp3_with_fallback(text: str, profile: dict[str, str], t
             try:
                 tts_resp = await tts_client.aio.models.generate_content(
                     model=tts_model,
-                    contents=text,
+                    contents=tts_prompt,
                     config=tts_config
                 )
                 break
