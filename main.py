@@ -1291,18 +1291,6 @@ def _build_diag_headers(llm_diag: dict, tts_diag: dict) -> dict[str, str]:
     return out
 
 
-_ROLE_TTS_STYLE_PRESETS: dict[tuple[str, str], str] = {
-    ("guard", "female"): "warm, cheerful young Indian woman",
-    ("station_master", "female"): "bright, poised young Indian woman",
-    ("ttr", "female"): "friendly, lively young Indian woman",
-    ("alp", "female"): "energetic, bright young Indian woman",
-    ("guard", "male"): "calm, seasoned Indian man",
-    ("station_master", "male"): "firm, seasoned Indian man",
-    ("ttr", "male"): "warm, brisk Indian man",
-    ("alp", "male"): "energetic, young Indian man",
-}
-
-
 async def synthesize_tts_mp3_with_fallback(
     text: str,
     profile: dict[str, str],
@@ -1315,14 +1303,9 @@ async def synthesize_tts_mp3_with_fallback(
     if not tts_text:
         tts_text = "Radio signal acknowledged."
 
-    role_l = str(profile.get("role") or "guard").strip().lower()
-    gender_l = str(profile.get("gender") or "male").strip().lower()
-    style_preset = _ROLE_TTS_STYLE_PRESETS.get((role_l, gender_l), "warm, natural Indian crew member")
-    clean_tone = re.sub(r"[^A-Za-z0-9 ,\-]", "", str(tone_hint or "")).strip(" ,-")[:45]
-    mood_clause = f", {clean_tone}" if clean_tone else ""
-    # Concise Gemini TTS "Say ...:" directive avoids robotic flat first turns without multi-clause essays
-    styled_tts_input = f"Say warmly like a {style_preset}{mood_clause}:\n{tts_text}"
-    cache_key = (profile["gemini_voice"], re.sub(r"\s+", " ", tts_text.strip().lower()), style_preset)
+    # Never prepend English style/persona prefixes into TTS contents:
+    # Gemini TTS models read prefix directives aloud, inflating duration and breaking language lock.
+    cache_key = (profile["gemini_voice"], re.sub(r"\s+", " ", tts_text.strip().lower()), "pure")
 
     if len(tts_text) <= 95 and cache_key in TTS_AUDIO_CACHE:
         TTS_AUDIO_CACHE.move_to_end(cache_key)
@@ -1339,9 +1322,6 @@ async def synthesize_tts_mp3_with_fallback(
                 "audio_bytes": len(cached_mp3),
             })
         return cached_mp3
-
-    word_count = len(tts_text.split())
-    max_normal_s = min(9.8, max(7.0, max(word_count * 0.55, len(tts_text) / 12.0) + 2.5))
 
     tts_config = types.GenerateContentConfig(
         response_modalities=["AUDIO"],
@@ -1374,14 +1354,13 @@ async def synthesize_tts_mp3_with_fallback(
         gemini_tiers.append(("tts_tier2", FALLBACK_TTS_MODEL))
 
     best_mp3: bytes | None = None
-    best_dur_s: float = 9999.0
+    best_dur_s: float = 0.0
     best_tier: str = ""
     best_model: str = ""
     attempted: list[dict] = []
     t_all0 = time.perf_counter()
     last_err: Exception | None = None
 
-    use_bare_fallback_text = False
     try:
         for tier_label, tts_model in gemini_tiers:
             cd_reason = _get_tts_cooldown_reason(tts_model)
@@ -1389,13 +1368,12 @@ async def synthesize_tts_mp3_with_fallback(
                 attempted.append({"tier": tier_label, "model": tts_model, "status": "skipped_cooldown", "reason": cd_reason, "latency_ms": 0})
                 continue
 
-            prompt_for_tier = tts_text if use_bare_fallback_text else styled_tts_input
             t_m0 = time.perf_counter()
             try:
                 tts_resp = await asyncio.wait_for(
                     tts_client.aio.models.generate_content(
                         model=tts_model,
-                        contents=prompt_for_tier,
+                        contents=tts_text,
                         config=tts_config,
                     ),
                     timeout=TTS_GEMINI_TIMEOUT_S,
@@ -1407,17 +1385,9 @@ async def synthesize_tts_mp3_with_fallback(
                     _trim_and_encode_tts_mp3, raw_audio, mime_type, None
                 )
                 lat_ms = int((time.perf_counter() - t_m0) * 1000)
-                if cand_dur <= max_normal_s:
-                    best_mp3, best_dur_s, best_tier, best_model = cand_mp3, cand_dur, tier_label, tts_model
-                    attempted.append({"tier": tier_label, "model": tts_model, "status": "ok", "reason": "", "latency_ms": lat_ms})
-                    break
-                # Bloated duration (e.g. model read style line aloud) -> retry next tier with pure bare text
-                use_bare_fallback_text = True
-                bloat_reason = f"bloated_dur({cand_dur:.2f}s>{max_normal_s:.2f}s)"
-                if cand_dur < best_dur_s:
-                    best_mp3, best_dur_s, best_tier, best_model = cand_mp3, cand_dur, tier_label, tts_model
-                attempted.append({"tier": tier_label, "model": tts_model, "status": "bloated", "reason": bloat_reason, "latency_ms": lat_ms})
-                print(f"[TTS DURATION GUARD] {tier_label}/{tts_model} produced {bloat_reason}; switching immediately")
+                best_mp3, best_dur_s, best_tier, best_model = cand_mp3, cand_dur, tier_label, tts_model
+                attempted.append({"tier": tier_label, "model": tts_model, "status": "ok", "reason": "", "latency_ms": lat_ms})
+                break
             except Exception as e:
                 last_err = e
                 lat_ms = int((time.perf_counter() - t_m0) * 1000)
@@ -1427,14 +1397,13 @@ async def synthesize_tts_mp3_with_fallback(
                 attempted.append({"tier": tier_label, "model": tts_model, "status": "failed", "reason": err_tag, "latency_ms": lat_ms})
                 print(f"[TTS FALLBACK] {tier_label}/{tts_model} failed ({err_tag}) in {lat_ms}ms -> switching immediately")
 
-        # Tier 3: Google Cloud Text-to-Speech REST API if Gemini TTS failed or only returned bloated > max_normal_s
-        if best_mp3 is None or best_dur_s > max_normal_s:
+        # Tier 3: Google Cloud Text-to-Speech REST API if Gemini TTS tiers failed or were in cooldown
+        if best_mp3 is None:
             t_c0 = time.perf_counter()
             try:
                 cloud_mp3, cloud_dur = await _synthesize_cloud_tts_mp3(tts_text, profile, lang_hint=lang_hint)
                 lat_ms = int((time.perf_counter() - t_c0) * 1000)
-                if best_mp3 is None or cloud_dur < best_dur_s:
-                    best_mp3, best_dur_s, best_tier, best_model = cloud_mp3, cloud_dur, "tts_tier3_cloud_tts", "google-cloud-tts"
+                best_mp3, best_dur_s, best_tier, best_model = cloud_mp3, cloud_dur, "tts_tier3_cloud_tts", "google-cloud-tts"
                 attempted.append({"tier": "tts_tier3_cloud_tts", "model": "google-cloud-tts", "status": "ok", "reason": "", "latency_ms": lat_ms})
             except Exception as e_cloud:
                 last_err = e_cloud
