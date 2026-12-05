@@ -9,8 +9,14 @@ import uuid
 import asyncio
 import traceback
 import json
+from datetime import datetime, timezone, timedelta
 from urllib.parse import quote
 from collections import OrderedDict
+try:
+    from zoneinfo import ZoneInfo
+except ImportError:  # pragma: no cover
+    ZoneInfo = None
+import httpx
 from fastapi import FastAPI, HTTPException, Header, Request, UploadFile, File, Form, Response
 from pydantic import BaseModel
 from dotenv import load_dotenv
@@ -34,9 +40,15 @@ ADMIN_SECRET_KEY = os.getenv("ADMIN_SECRET_KEY")
 SESSION_SIGNING_SECRET = os.getenv("SESSION_SIGNING_SECRET") or ADMIN_SECRET_KEY or "tuf-commercial-secret-2026"
 
 PRIMARY_LLM_MODEL = os.getenv("PRIMARY_LLM_MODEL", "gemini-3.8-flash")
-FALLBACK_LLM_MODEL = os.getenv("FALLBACK_LLM_MODEL", "gemini-3.8-flash")
+FALLBACK_LLM_MODEL = os.getenv("FALLBACK_LLM_MODEL", "gemini-3.8-flash-lite")
 PRIMARY_TTS_MODEL = os.getenv("PRIMARY_TTS_MODEL", "gemini-3.8-flash-lite-tts")
 FALLBACK_TTS_MODEL = os.getenv("FALLBACK_TTS_MODEL", "gemini-3.8-flash-tts")
+GOOGLE_CLOUD_TTS_API_KEY = os.getenv("GOOGLE_CLOUD_TTS_API_KEY") or GEMINI_API_KEY or ""
+CLOUD_TTS_ENDPOINT = "https://texttospeech.googleapis.com/v1/text:synthesize"
+LLM_ATTEMPT_TIMEOUT_S = float(os.getenv("LLM_ATTEMPT_TIMEOUT_S", "12.0"))
+TTS_GEMINI_TIMEOUT_S = float(os.getenv("TTS_GEMINI_TIMEOUT_S", "10.0"))
+CLOUD_TTS_TIMEOUT_S = float(os.getenv("CLOUD_TTS_TIMEOUT_S", "8.0"))
+FALLBACK_DEBUG_LOG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tts_llm_fallback_debug.log")
 
 supabase: Client = create_client(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY)
 client = genai.Client(api_key=GEMINI_API_KEY)
@@ -914,12 +926,24 @@ COMMUNICATED:{json.dumps(communicated or [], ensure_ascii=False, separators=(","
 """
 
 
-async def call_gemini_with_fallback(contents, sys_prompt=None, use_search=False, json_mode=False):
+async def call_gemini_with_fallback(
+    contents,
+    sys_prompt=None,
+    use_search=False,
+    json_mode=False,
+    diag_out: dict | None = None,
+):
     tools = [types.Tool(google_search=types.GoogleSearch())] if (use_search and not json_mode) else None
-    models_to_try = [PRIMARY_LLM_MODEL, FALLBACK_LLM_MODEL]
+    models_to_try = [PRIMARY_LLM_MODEL]
+    if FALLBACK_LLM_MODEL and FALLBACK_LLM_MODEL != PRIMARY_LLM_MODEL:
+        models_to_try.append(FALLBACK_LLM_MODEL)
+
     last_err = None
+    attempted: list[dict] = []
+    t_all0 = time.perf_counter()
 
     for idx, model_name in enumerate(models_to_try):
+        tier_label = "llm_primary" if idx == 0 else "llm_fallback"
         cfg_kwargs = {
             "system_instruction": sys_prompt,
             "max_output_tokens": 512,
@@ -931,25 +955,291 @@ async def call_gemini_with_fallback(contents, sys_prompt=None, use_search=False,
         if json_mode:
             cfg_kwargs["response_mime_type"] = "application/json"
 
-        try:
-            return await client.aio.models.generate_content(
-                model=model_name,
-                contents=contents,
-                config=types.GenerateContentConfig(**cfg_kwargs)
-            )
-        except Exception as e:
-            last_err = e
-            print(f"[LLM FALLBACK WARNING] {model_name} failed: {e}")
-            if idx < len(models_to_try) - 1:
-                await asyncio.sleep(0.25)
-                continue
+        # Max 1 quick retry ONLY on transient 5xx/connection error; 0 retries on quota/429/4xx/timeout
+        max_local_attempts = 2
+        for sub_try in range(max_local_attempts):
+            t_m0 = time.perf_counter()
+            try:
+                resp = await asyncio.wait_for(
+                    client.aio.models.generate_content(
+                        model=model_name,
+                        contents=contents,
+                        config=types.GenerateContentConfig(**cfg_kwargs),
+                    ),
+                    timeout=LLM_ATTEMPT_TIMEOUT_S,
+                )
+                lat_ms = int((time.perf_counter() - t_m0) * 1000)
+                attempted.append({"tier": tier_label, "model": model_name, "status": "ok", "reason": "", "latency_ms": lat_ms})
+                fb_reason = "; ".join(f"{a['model']}:{a['reason']}" for a in attempted if a["status"] != "ok")
+                if diag_out is not None:
+                    diag_out.update({
+                        "llm_attempted": attempted,
+                        "llm_model_used": model_name,
+                        "llm_tier": tier_label,
+                        "llm_fallback_reason": fb_reason,
+                        "llm_latency_ms": int((time.perf_counter() - t_all0) * 1000),
+                    })
+                print(f"[LLM OK] tier={tier_label} model={model_name} latency={lat_ms}ms fallback_reason={fb_reason or 'NONE'}")
+                return resp
+            except Exception as e:
+                last_err = e
+                lat_ms = int((time.perf_counter() - t_m0) * 1000)
+                err_tag = _classify_api_error(e)
+                if sub_try == 0 and _is_transient_network_or_5xx(e):
+                    await asyncio.sleep(0.05)
+                    continue
+                attempted.append({"tier": tier_label, "model": model_name, "status": "failed", "reason": err_tag, "latency_ms": lat_ms})
+                print(f"[LLM FALLBACK] tier={tier_label} model={model_name} failed ({err_tag}) in {lat_ms}ms -> switching immediately")
+                break
+
+    if diag_out is not None:
+        diag_out.update({
+            "llm_attempted": attempted,
+            "llm_model_used": "FAILED",
+            "llm_tier": "none",
+            "llm_fallback_reason": "; ".join(f"{a['model']}:{a['reason']}" for a in attempted),
+            "llm_latency_ms": int((time.perf_counter() - t_all0) * 1000),
+        })
     raise last_err
 
 
 HARD_MAX_TTS_SECONDS = 10.0
+_GEMINI_TTS_COOLDOWN: dict[str, dict] = {}
+_CLOUD_TTS_HTTP: httpx.AsyncClient | None = None
 
 
-async def synthesize_tts_mp3_with_fallback(text: str, profile: dict[str, str], tone_hint: str = "", lang_hint: str = "") -> bytes:
+def _get_cloud_tts_http() -> httpx.AsyncClient:
+    global _CLOUD_TTS_HTTP
+    if _CLOUD_TTS_HTTP is None or _CLOUD_TTS_HTTP.is_closed:
+        _CLOUD_TTS_HTTP = httpx.AsyncClient(timeout=httpx.Timeout(CLOUD_TTS_TIMEOUT_S))
+    return _CLOUD_TTS_HTTP
+
+
+def _current_pt_now() -> datetime:
+    if ZoneInfo is not None:
+        try:
+            return datetime.now(ZoneInfo("America/Los_Angeles"))
+        except Exception:
+            pass
+    return datetime.now(timezone(timedelta(hours=-8)))
+
+
+def _current_pt_day_str() -> str:
+    return _current_pt_now().strftime("%Y-%m-%d")
+
+
+def _next_daily_quota_reset_ts() -> float:
+    now_pt = _current_pt_now()
+    next_mid_pt = (now_pt + timedelta(days=1)).replace(hour=0, minute=1, second=0, microsecond=0)
+    return time.time() + max(60.0, (next_mid_pt - now_pt).total_seconds())
+
+
+def _is_quota_or_429_error(exc: Exception) -> bool:
+    s = str(exc or "").lower()
+    return any(tok in s for tok in ("429", "resource_exhausted", "quota", "rate limit", "too many requests", "exhausted"))
+
+
+def _is_transient_network_or_5xx(exc: Exception) -> bool:
+    if isinstance(exc, asyncio.TimeoutError) or _is_quota_or_429_error(exc):
+        return False
+    s = str(exc or "").lower()
+    if any(tok in s for tok in ("400", "401", "403", "404", "invalid_argument", "permission_denied", "unauthenticated")):
+        return False
+    return any(tok in s for tok in ("500", "502", "503", "504", "unavailable", "connection", "reset", "eof", "remoteprotocol", "temporary"))
+
+
+def _classify_api_error(exc: Exception) -> str:
+    if isinstance(exc, asyncio.TimeoutError):
+        return "timeout"
+    s = str(exc or "").strip().replace("\n", " ")
+    low = s.lower()
+    if _is_quota_or_429_error(exc):
+        return f"quota_429({s[:90]})"
+    for code in ("400", "401", "403", "404", "500", "502", "503", "504"):
+        if code in low:
+            return f"http_{code}({s[:90]})"
+    return f"{type(exc).__name__}({s[:90]})"
+
+
+def _get_tts_cooldown_reason(model_name: str) -> str:
+    entry = _GEMINI_TTS_COOLDOWN.get(model_name)
+    if not entry:
+        return ""
+    now_ts = time.time()
+    pt_day = _current_pt_day_str()
+    if now_ts >= entry["until_ts"] or pt_day != entry.get("pt_day"):
+        _GEMINI_TTS_COOLDOWN.pop(model_name, None)
+        return ""
+    rem_s = int(max(1, entry["until_ts"] - now_ts))
+    return f"cooldown({entry.get('reason', 'quota_429')},rem={rem_s}s)"
+
+
+def _set_tts_cooldown(model_name: str, reason: str) -> None:
+    low = reason.lower()
+    pt_day = _current_pt_day_str()
+    # Daily RPD exhaustion sleeps until next Pacific midnight reset; short RPM burst sleeps 120s
+    if any(tok in low for tok in ("perday", "daily", "rpd", "resource_exhausted", "limit: 0")):
+        until_ts = _next_daily_quota_reset_ts()
+    else:
+        until_ts = time.time() + 120.0
+    _GEMINI_TTS_COOLDOWN[model_name] = {"until_ts": until_ts, "pt_day": pt_day, "reason": reason[:80]}
+
+
+def _lang_bucket_backend(lang_hint: str, text: str = "") -> str:
+    if any("\u0b80" <= ch <= "\u0bff" for ch in text):
+        return "ta"
+    if any("\u0900" <= ch <= "\u097f" for ch in text):
+        return "hi"
+    if any("\u0c00" <= ch <= "\u0c7f" for ch in text):
+        return "te"
+    if any("\u0d00" <= ch <= "\u0d7f" for ch in text):
+        return "ml"
+    if any("\u0c80" <= ch <= "\u0cff" for ch in text):
+        return "kn"
+    low = (lang_hint or "").strip().lower()
+    if "english only" in low or low == "english":
+        return "en"
+    if "hindi" in low:
+        return "hi"
+    if "telugu" in low:
+        return "te"
+    if "malayalam" in low:
+        return "ml"
+    if "kannada" in low:
+        return "kn"
+    if "tamil" in low:
+        return "ta"
+    return "en"
+
+
+_CLOUD_TTS_VOICE_MAP: dict[tuple[str, str], tuple[str, str]] = {
+    ("en", "female"): ("en-IN", "en-IN-Wavenet-D"),
+    ("en", "male"): ("en-IN", "en-IN-Wavenet-B"),
+    ("hi", "female"): ("hi-IN", "hi-IN-Wavenet-A"),
+    ("hi", "male"): ("hi-IN", "hi-IN-Wavenet-B"),
+    ("ta", "female"): ("ta-IN", "ta-IN-Wavenet-A"),
+    ("ta", "male"): ("ta-IN", "ta-IN-Wavenet-B"),
+    ("te", "female"): ("te-IN", "te-IN-Standard-A"),
+    ("te", "male"): ("te-IN", "te-IN-Standard-B"),
+    ("ml", "female"): ("ml-IN", "ml-IN-Wavenet-A"),
+    ("ml", "male"): ("ml-IN", "ml-IN-Wavenet-B"),
+    ("kn", "female"): ("kn-IN", "kn-IN-Wavenet-A"),
+    ("kn", "male"): ("kn-IN", "kn-IN-Wavenet-B"),
+}
+
+
+async def _synthesize_cloud_tts_mp3(text: str, profile: dict[str, str], lang_hint: str = "") -> tuple[bytes, float]:
+    api_key = os.getenv("GOOGLE_CLOUD_TTS_API_KEY") or GEMINI_API_KEY or ""
+    if not api_key:
+        raise RuntimeError("Missing GOOGLE_CLOUD_TTS_API_KEY / GEMINI_API_KEY for Cloud TTS Tier 3")
+
+    role_l = str(profile.get("role") or "guard").strip().lower()
+    gender_l = str(profile.get("gender") or "male").strip().lower()
+    if gender_l not in ("male", "female"):
+        gender_l = "male"
+
+    bucket = _lang_bucket_backend(lang_hint, text)
+    lang_code, voice_name = _CLOUD_TTS_VOICE_MAP.get((bucket, gender_l), ("en-IN", "en-IN-Wavenet-D" if gender_l == "female" else "en-IN-Wavenet-B"))
+    ssml_gender = "FEMALE" if gender_l == "female" else "MALE"
+
+    if gender_l == "female":
+        pitch, speaking_rate = 1.5, 1.06
+    else:
+        role_tuning = {
+            "alp": (0.5, 1.06),
+            "ttr": (0.0, 1.03),
+            "guard": (-1.5, 0.98),
+            "station_master": (-2.5, 0.97),
+        }
+        pitch, speaking_rate = role_tuning.get(role_l, (0.0, 1.02))
+
+    url = f"{CLOUD_TTS_ENDPOINT}?key={api_key}"
+    http_client = _get_cloud_tts_http()
+
+    for use_named_voice in (True, False):
+        voice_obj = {"languageCode": lang_code, "ssmlGender": ssml_gender}
+        if use_named_voice and voice_name:
+            voice_obj["name"] = voice_name
+        body = {
+            "input": {"text": text},
+            "voice": voice_obj,
+            "audioConfig": {
+                "audioEncoding": "MP3",
+                "speakingRate": speaking_rate,
+                "pitch": pitch,
+            },
+        }
+        resp = await asyncio.wait_for(http_client.post(url, json=body), timeout=CLOUD_TTS_TIMEOUT_S)
+        if resp.status_code == 200:
+            data_j = resp.json()
+            b64_audio = str(data_j.get("audioContent") or "").strip()
+            if not b64_audio:
+                raise RuntimeError("Cloud TTS returned empty audioContent")
+            raw_mp3 = base64.b64decode(b64_audio)
+            return await asyncio.to_thread(_trim_and_encode_tts_mp3, raw_mp3, "audio/mpeg", HARD_MAX_TTS_SECONDS)
+        if resp.status_code == 400 and use_named_voice:
+            # Retry cleanly once without specific voice name so Cloud TTS picks valid language/gender voice
+            continue
+        raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:160]}")
+    raise RuntimeError("Cloud TTS failed without audio")
+
+
+def append_fallback_debug_log(entry: dict) -> None:
+    """Thread-safe non-fatal append to tts_llm_fallback_debug.log in backend root."""
+    try:
+        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        llm_att = ", ".join(f"{a.get('model')}({a.get('status')}:{a.get('latency_ms', 0)}ms)" for a in (entry.get("llm_attempted") or [])) or "NONE"
+        tts_att = ", ".join(
+            f"{a.get('tier')}/{a.get('model')}({a.get('status')}:{a.get('latency_ms', 0)}ms" + (f":{a.get('reason')}" if a.get("reason") else "") + ")"
+            for a in (entry.get("tts_attempted") or [])
+        ) or "NONE"
+        lines = [
+            "-" * 80,
+            f"[{ts}] req={entry.get('request_id') or 'NONE'} | endpoint={entry.get('endpoint') or 'NONE'} | role={entry.get('role') or '?'} | lang={entry.get('language') or '?'}",
+            f"LLM Attempted  : {llm_att}",
+            f"LLM Result     : model={entry.get('llm_model_used') or 'NONE'} | tier={entry.get('llm_tier') or 'none'} | latency={entry.get('llm_latency_ms', 0)}ms | fallback_reason={entry.get('llm_fallback_reason') or 'NONE'}",
+            f"TTS Attempted  : {tts_att}",
+            f"TTS Result     : model={entry.get('tts_model_used') or 'NONE'} | tier={entry.get('tts_tier') or 'none'} | cloud_tts_used={bool(entry.get('tts_cloud_used'))} | latency={entry.get('tts_latency_ms', 0)}ms | fallback_reason={entry.get('tts_fallback_reason') or 'NONE'}",
+            f"Audio & Total  : duration={entry.get('audio_duration_s', 0.0):.2f}s | bytes={entry.get('audio_bytes', 0)} | total_latency={entry.get('total_latency_ms', 0)}ms",
+            "-" * 80,
+        ]
+        with open(FALLBACK_DEBUG_LOG_PATH, "a", encoding="utf-8", errors="replace") as fh:
+            fh.write("\n".join(lines) + "\n")
+    except Exception:
+        pass
+
+
+def _build_diag_headers(llm_diag: dict, tts_diag: dict) -> dict[str, str]:
+    llm_att_s = ";".join(f"{a.get('model')}:{a.get('status')}:{a.get('latency_ms', 0)}ms" for a in (llm_diag.get("llm_attempted") or []))
+    tts_att_s = ";".join(f"{a.get('model')}:{a.get('status')}:{a.get('latency_ms', 0)}ms" for a in (tts_diag.get("tts_attempted") or []))
+    out = {}
+    if llm_diag:
+        out.update({
+            "X-LLM-Model-Used": str(llm_diag.get("llm_model_used") or "")[:80],
+            "X-LLM-Tier": str(llm_diag.get("llm_tier") or "")[:40],
+            "X-LLM-Attempted": llm_att_s[:240],
+            "X-LLM-Fallback-Reason": quote(str(llm_diag.get("llm_fallback_reason") or "")[:180]),
+            "X-LLM-Latency-Ms": str(llm_diag.get("llm_latency_ms", 0)),
+        })
+    if tts_diag:
+        out.update({
+            "X-TTS-Model-Used": str(tts_diag.get("tts_model_used") or "")[:80],
+            "X-TTS-Tier": str(tts_diag.get("tts_tier") or "")[:40],
+            "X-TTS-Attempted": tts_att_s[:280],
+            "X-TTS-Fallback-Reason": quote(str(tts_diag.get("tts_fallback_reason") or "")[:180]),
+            "X-TTS-Latency-Ms": str(tts_diag.get("tts_latency_ms", 0)),
+            "X-Audio-Duration-Sec": str(tts_diag.get("audio_duration_s", 0.0)),
+        })
+    return out
+
+
+async def synthesize_tts_mp3_with_fallback(
+    text: str,
+    profile: dict[str, str],
+    tone_hint: str = "",
+    lang_hint: str = "",
+    diag_out: dict | None = None,
+) -> bytes:
     tts_text = _clamp_reply_for_tts(text, max_sentences=2, max_chars=200)
     if not tts_text:
         tts_text = "Radio signal acknowledged."
@@ -960,7 +1250,19 @@ async def synthesize_tts_mp3_with_fallback(text: str, profile: dict[str, str], t
 
     if len(tts_text) <= 95 and cache_key in TTS_AUDIO_CACHE:
         TTS_AUDIO_CACHE.move_to_end(cache_key)
-        return TTS_AUDIO_CACHE[cache_key]
+        cached_mp3 = TTS_AUDIO_CACHE[cache_key]
+        if diag_out is not None:
+            diag_out.update({
+                "tts_attempted": [{"tier": "cache", "model": "tts_cache", "status": "ok", "reason": "", "latency_ms": 0}],
+                "tts_model_used": "tts_cache",
+                "tts_tier": "tts_cache",
+                "tts_cloud_used": False,
+                "tts_fallback_reason": "",
+                "tts_latency_ms": 0,
+                "audio_duration_s": round(len(cached_mp3) / 8000.0, 2),
+                "audio_bytes": len(cached_mp3),
+            })
+        return cached_mp3
 
     word_count = len(tts_text.split())
     max_normal_s = min(9.8, max(7.0, max(word_count * 0.55, len(tts_text) / 12.0) + 2.5))
@@ -990,18 +1292,34 @@ async def synthesize_tts_mp3_with_fallback(text: str, profile: dict[str, str], t
             pass
         return b"", ""
 
-    models_to_try = [PRIMARY_TTS_MODEL, FALLBACK_TTS_MODEL]
+    gemini_tiers = [("tts_tier1", PRIMARY_TTS_MODEL)]
+    if FALLBACK_TTS_MODEL and FALLBACK_TTS_MODEL != PRIMARY_TTS_MODEL:
+        gemini_tiers.append(("tts_tier2", FALLBACK_TTS_MODEL))
+
     best_mp3: bytes | None = None
     best_dur_s: float = 9999.0
-    last_err = None
+    best_tier: str = ""
+    best_model: str = ""
+    attempted: list[dict] = []
+    t_all0 = time.perf_counter()
+    last_err: Exception | None = None
 
     try:
-        for idx, tts_model in enumerate(models_to_try):
+        for tier_label, tts_model in gemini_tiers:
+            cd_reason = _get_tts_cooldown_reason(tts_model)
+            if cd_reason:
+                attempted.append({"tier": tier_label, "model": tts_model, "status": "skipped_cooldown", "reason": cd_reason, "latency_ms": 0})
+                continue
+
+            t_m0 = time.perf_counter()
             try:
-                tts_resp = await tts_client.aio.models.generate_content(
-                    model=tts_model,
-                    contents=tts_input,
-                    config=tts_config,
+                tts_resp = await asyncio.wait_for(
+                    tts_client.aio.models.generate_content(
+                        model=tts_model,
+                        contents=tts_input,
+                        config=tts_config,
+                    ),
+                    timeout=TTS_GEMINI_TIMEOUT_S,
                 )
                 raw_audio, mime_type = _extract_raw_audio(tts_resp)
                 if not raw_audio:
@@ -1009,27 +1327,56 @@ async def synthesize_tts_mp3_with_fallback(text: str, profile: dict[str, str], t
                 cand_mp3, cand_dur = await asyncio.to_thread(
                     _trim_and_encode_tts_mp3, raw_audio, mime_type, None
                 )
-                if cand_dur < best_dur_s:
-                    best_mp3, best_dur_s = cand_mp3, cand_dur
+                lat_ms = int((time.perf_counter() - t_m0) * 1000)
                 if cand_dur <= max_normal_s:
+                    best_mp3, best_dur_s, best_tier, best_model = cand_mp3, cand_dur, tier_label, tts_model
+                    attempted.append({"tier": tier_label, "model": tts_model, "status": "ok", "reason": "", "latency_ms": lat_ms})
                     break
-                print(
-                    f"[TTS DURATION GUARD] {tts_model} produced bloated {cand_dur:.2f}s > {max_normal_s:.2f}s "
-                    f"for {len(tts_text)} chars; retrying on {FALLBACK_TTS_MODEL}"
-                )
-                if idx < len(models_to_try) - 1:
-                    await asyncio.sleep(0.15)
+                # Bloated duration -> record and immediately try next tier
+                bloat_reason = f"bloated_dur({cand_dur:.2f}s>{max_normal_s:.2f}s)"
+                if cand_dur < best_dur_s:
+                    best_mp3, best_dur_s, best_tier, best_model = cand_mp3, cand_dur, tier_label, tts_model
+                attempted.append({"tier": tier_label, "model": tts_model, "status": "bloated", "reason": bloat_reason, "latency_ms": lat_ms})
+                print(f"[TTS DURATION GUARD] {tier_label}/{tts_model} produced {bloat_reason}; switching immediately")
             except Exception as e:
                 last_err = e
-                print(f"[TTS FALLBACK WARNING] {tts_model} failed: {e}")
-                if idx < len(models_to_try) - 1:
-                    await asyncio.sleep(0.25)
-                    continue
+                lat_ms = int((time.perf_counter() - t_m0) * 1000)
+                err_tag = _classify_api_error(e)
+                if _is_quota_or_429_error(e):
+                    _set_tts_cooldown(tts_model, err_tag)
+                attempted.append({"tier": tier_label, "model": tts_model, "status": "failed", "reason": err_tag, "latency_ms": lat_ms})
+                print(f"[TTS FALLBACK] {tier_label}/{tts_model} failed ({err_tag}) in {lat_ms}ms -> switching immediately")
+
+        # Tier 3: Google Cloud Text-to-Speech REST API if Gemini TTS failed or only returned bloated > max_normal_s
+        if best_mp3 is None or best_dur_s > max_normal_s:
+            t_c0 = time.perf_counter()
+            try:
+                cloud_mp3, cloud_dur = await _synthesize_cloud_tts_mp3(tts_text, profile, lang_hint=lang_hint)
+                lat_ms = int((time.perf_counter() - t_c0) * 1000)
+                if best_mp3 is None or cloud_dur < best_dur_s:
+                    best_mp3, best_dur_s, best_tier, best_model = cloud_mp3, cloud_dur, "tts_tier3_cloud_tts", "google-cloud-tts"
+                attempted.append({"tier": "tts_tier3_cloud_tts", "model": "google-cloud-tts", "status": "ok", "reason": "", "latency_ms": lat_ms})
+            except Exception as e_cloud:
+                last_err = e_cloud
+                lat_ms = int((time.perf_counter() - t_c0) * 1000)
+                attempted.append({"tier": "tts_tier3_cloud_tts", "model": "google-cloud-tts", "status": "failed", "reason": _classify_api_error(e_cloud), "latency_ms": lat_ms})
+                print(f"[TTS FALLBACK] tts_tier3_cloud_tts failed ({_classify_api_error(e_cloud)}) in {lat_ms}ms")
     finally:
         TTS_SEMAPHORE.release()
 
     if not best_mp3:
-        raise HTTPException(status_code=500, detail=f"Failed to generate audio from Gemini TTS: {last_err}")
+        if diag_out is not None:
+            diag_out.update({
+                "tts_attempted": attempted,
+                "tts_model_used": "FAILED",
+                "tts_tier": "none",
+                "tts_cloud_used": False,
+                "tts_fallback_reason": "; ".join(f"{a['model']}:{a['reason']}" for a in attempted if a.get("reason")),
+                "tts_latency_ms": int((time.perf_counter() - t_all0) * 1000),
+                "audio_duration_s": 0.0,
+                "audio_bytes": 0,
+            })
+        raise HTTPException(status_code=500, detail=f"Failed to generate audio across all 3 TTS tiers: {last_err}")
 
     was_duration_capped = False
     if best_dur_s > HARD_MAX_TTS_SECONDS:
@@ -1038,6 +1385,23 @@ async def synthesize_tts_mp3_with_fallback(text: str, profile: dict[str, str], t
         best_mp3, best_dur_s = await asyncio.to_thread(
             _trim_and_encode_tts_mp3, best_mp3, "audio/mpeg", HARD_MAX_TTS_SECONDS
         )
+
+    fb_reason = "; ".join(
+        f"{a['model']}:{a['reason']}"
+        for a in attempted
+        if a["status"] != "ok" and a.get("reason")
+    )
+    if diag_out is not None:
+        diag_out.update({
+            "tts_attempted": attempted,
+            "tts_model_used": best_model,
+            "tts_tier": best_tier,
+            "tts_cloud_used": (best_tier == "tts_tier3_cloud_tts"),
+            "tts_fallback_reason": fb_reason,
+            "tts_latency_ms": int((time.perf_counter() - t_all0) * 1000),
+            "audio_duration_s": round(float(best_dur_s), 2),
+            "audio_bytes": len(best_mp3),
+        })
 
     if len(tts_text) <= 95 and (not was_duration_capped) and best_dur_s <= HARD_MAX_TTS_SECONDS:
         TTS_AUDIO_CACHE[cache_key] = best_mp3
@@ -1172,8 +1536,17 @@ AUDIO TURN OUTPUT FORMAT:
         f"Loco Pilot {lp_name} is speaking on walkie-talkie to {role.upper()}. Transcribe and reply in JSON."
     ]
 
+    t_turn0 = time.perf_counter()
+    llm_diag: dict = {}
+    tts_diag: dict = {}
     try:
-        resp = await call_gemini_with_fallback(contents=contents, sys_prompt=combined_sys, use_search=False, json_mode=True)
+        resp = await call_gemini_with_fallback(
+            contents=contents,
+            sys_prompt=combined_sys,
+            use_search=False,
+            json_mode=True,
+            diag_out=llm_diag,
+        )
         parsed = json.loads(resp.text or "{}")
         user_text = str(parsed.get("user_text") or "Signal status check.").strip()
         raw_reply = str(parsed.get("reply") or "Radio signal acknowledged.").strip()
@@ -1186,7 +1559,8 @@ AUDIO TURN OUTPUT FORMAT:
             text=cleaned,
             profile=profile,
             tone_hint=voice_style,
-            lang_hint=selected_language
+            lang_hint=selected_language,
+            diag_out=tts_diag,
         )
 
         if await request.is_disconnected():
@@ -1198,6 +1572,15 @@ AUDIO TURN OUTPUT FORMAT:
             )
             raise HTTPException(status_code=499, detail="Client disconnected before audio delivery")
 
+        append_fallback_debug_log({
+            "request_id": req_id,
+            "endpoint": "/v2/voice-turn-audio",
+            "role": role,
+            "language": selected_language,
+            **llm_diag,
+            **tts_diag,
+            "total_latency_ms": int((time.perf_counter() - t_turn0) * 1000),
+        })
         resynth_tok = sign_resynth_token(user_auth["license_key"], user_auth["email"], req_id)
         return Response(
             content=mp3_bytes,
@@ -1207,6 +1590,7 @@ AUDIO TURN OUTPUT FORMAT:
                 "X-Reply-Text": quote(cleaned[:600]),
                 "X-Remaining-Credits": str(max(0, remaining)),
                 "X-Guardrail-Resynth-Token": resynth_tok,
+                **_build_diag_headers(llm_diag, tts_diag),
             }
         )
     except HTTPException as exc:
@@ -1291,8 +1675,16 @@ AUDIO TURN OUTPUT FORMAT:
         f"Loco Pilot {lp_name} is speaking on walkie-talkie to {role.upper()}. Transcribe and reply in JSON."
     ]
 
+    t_turn0 = time.perf_counter()
+    llm_diag: dict = {}
     try:
-        resp = await call_gemini_with_fallback(contents=contents, sys_prompt=combined_sys, use_search=False, json_mode=True)
+        resp = await call_gemini_with_fallback(
+            contents=contents,
+            sys_prompt=combined_sys,
+            use_search=False,
+            json_mode=True,
+            diag_out=llm_diag,
+        )
         parsed = json.loads(resp.text or "{}")
         user_text = str(parsed.get("user_text") or "Signal status check.").strip()
         raw_reply = str(parsed.get("reply") or "Radio signal acknowledged.").strip()
@@ -1303,7 +1695,19 @@ AUDIO TURN OUTPUT FORMAT:
         if voice_style:
             USER_LAST_TONE[user_auth["license_key"]] = voice_style
 
-        return {"user_text": user_text, "reply": cleaned, "credits": user_auth["credits"]}
+        append_fallback_debug_log({
+            "request_id": "",
+            "endpoint": "/voice-turn",
+            "role": role,
+            "language": selected_language,
+            **llm_diag,
+            "total_latency_ms": int((time.perf_counter() - t_turn0) * 1000),
+        })
+        return Response(
+            content=json.dumps({"user_text": user_text, "reply": cleaned, "credits": user_auth["credits"]}),
+            media_type="application/json",
+            headers=_build_diag_headers(llm_diag, {}),
+        )
     except Exception as e:
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=f"Unified voice turn failed: {str(e)}")
@@ -1388,16 +1792,31 @@ async def generate_role_chat_response(
         user_msg = f"Loco Pilot {payload.lp_name}: {safe_speech}"
         use_search = needs_live_search(safe_speech) and not telemetry.get("event_type")
 
+        t_chat0 = time.perf_counter()
+        llm_diag: dict = {}
         response = await call_gemini_with_fallback(
             contents=user_msg,
             sys_prompt=sys_prompt,
-            use_search=use_search
+            use_search=use_search,
+            diag_out=llm_diag,
         )
 
         raw_reply = response.text if (response and response.text) else "Radio signal acknowledged."
         cleaned = _clamp_reply_for_tts(raw_reply) or "Radio signal acknowledged."
 
-        return {"reply": cleaned}
+        append_fallback_debug_log({
+            "request_id": "",
+            "endpoint": "/generate-chat",
+            "role": payload.role,
+            "language": payload.selected_language,
+            **llm_diag,
+            "total_latency_ms": int((time.perf_counter() - t_chat0) * 1000),
+        })
+        return Response(
+            content=json.dumps({"reply": cleaned}),
+            media_type="application/json",
+            headers=_build_diag_headers(llm_diag, {}),
+        )
     except HTTPException:
         raise
     except Exception as e:
@@ -1439,12 +1858,15 @@ async def generate_voice_assistant_response(
     USER_LAST_GENDER[license_key] = profile["gender"]
 
     cached_tone = payload.emotion.strip() or USER_LAST_TONE.pop(license_key, "")
+    t_gv0 = time.perf_counter()
+    tts_diag: dict = {}
     try:
         mp3_bytes = await synthesize_tts_mp3_with_fallback(
             text=payload.text,
             profile=profile,
             tone_hint=cached_tone,
-            lang_hint=payload.selected_language
+            lang_hint=payload.selected_language,
+            diag_out=tts_diag,
         )
 
         if await request.is_disconnected():
@@ -1460,10 +1882,21 @@ async def generate_voice_assistant_response(
             await refund_credit_once_async(user_email, license_key, device_id, request_id=req_id)
         raise HTTPException(status_code=500, detail=f"Voice synthesis failed: {str(e)}")
 
+    append_fallback_debug_log({
+        "request_id": (x_request_id or "").strip() or req_id,
+        "endpoint": "/generate-voice",
+        "role": profile.get("role") or payload.role,
+        "language": payload.selected_language,
+        **tts_diag,
+        "total_latency_ms": int((time.perf_counter() - t_gv0) * 1000),
+    })
     return Response(
         content=mp3_bytes,
         media_type="audio/mpeg",
-        headers={"X-Remaining-Credits": str(max(0, remaining))}
+        headers={
+            "X-Remaining-Credits": str(max(0, remaining)),
+            **_build_diag_headers({}, tts_diag),
+        }
     )
 
 
