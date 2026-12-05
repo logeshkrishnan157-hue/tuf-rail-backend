@@ -683,36 +683,98 @@ def resolve_voice_profile(voice_id: str, role: str = "", gender: str = "") -> di
 
 
 def infer_emotion_style(text: str, base_style: str, cached_tone: str = "", lang_hint: str = "") -> str:
-    lang_note = f" Language context: {lang_hint}." if lang_hint else ""
+    """Return a concise vocal style cue without verbose multi-clause scaffolding."""
     if cached_tone:
-        return f"{base_style}{lang_note} Emotional delivery: {cached_tone}."
+        return re.sub(r"\s+", " ", cached_tone).strip(" .,")[:80]
 
     txt = (text or "").lower()
     if any(w in txt for w in ("emergency", "danger", "overspeed", "stop immediately", "red signal", "caution", "warning", "spad")):
-        tone = "urgent, serious, high-alert radio delivery"
-    elif any(w in txt for w in ("sweetheart", "darling", "chellam", "azhagi", "love", "handsome", "cute", "miss you", "heart", "blush")):
-        tone = "warm, charming, playful, smiling, gently flirting tone with natural human pauses"
-    elif any(w in txt for w in ("dai", "dei", "loosu", "comedy", "joke", "roast", "haha", "sariyana", "poda", "podi", "mokkai")):
-        tone = "witty, teasing, playful banter with natural amused inflection"
-    elif any(w in txt for w in ("angry", "kovam", "irritat", "shut up", "nonsense", "stupid", "waste", "worst", "seri illa", "olunga")):
-        tone = "sharp, irritated, bold, fiery counter-arguing tone with snappy Indian cadence"
-    else:
-        tone = "natural, expressive, human conversational Indian cadence with zero robotic monotone"
-    return f"{base_style}{lang_note} Emotional delivery: {tone}."
+        return "urgent, crisp high-alert Indian railway radio delivery"
+    if any(w in txt for w in ("sweetheart", "darling", "chellam", "azhagi", "love", "handsome", "cute", "miss you", "heart", "blush")):
+        return "warm, playful, smiling conversational Indian voice"
+    if any(w in txt for w in ("dai", "dei", "loosu", "comedy", "joke", "roast", "haha", "sariyana", "poda", "podi", "mokkai")):
+        return "witty, teasing, lively Indian banter"
+    if any(w in txt for w in ("angry", "kovam", "irritat", "shut up", "nonsense", "stupid", "waste", "worst", "seri illa", "olunga")):
+        return "sharp, snappy, firm Indian conversational tone"
+    return "crisp, natural, lively Indian conversational pace"
 
 
-def pcm_or_wav_to_mp3(raw_audio: bytes, mime_type: str = "") -> bytes:
-    if raw_audio[:3] == b"ID3" or (len(raw_audio) > 2 and raw_audio[0] == 0xFF and (raw_audio[1] & 0xE0) == 0xE0):
-        return raw_audio
+def _clamp_reply_for_tts(text: str, max_sentences: int = 2, max_chars: int = 240) -> str:
+    """Keep spoken replies concise (1-2 sentences, <=240 chars) so TTS cannot ramble."""
+    clean = re.sub(r"\*+|#+", "", str(text or ""))
+    clean = re.sub(r"\s+", " ", clean).strip()
+    if not clean:
+        return ""
+    sentences = re.split(r"(?<=[.!?])\s+", clean)
+    clipped = " ".join(sentences[:max_sentences]).strip()
+    if len(clipped) > max_chars:
+        cut = clipped[:max_chars].rsplit(" ", 1)[0].strip()
+        clipped = (cut or clipped[:max_chars]).rstrip(" ,;:-")
+        if clipped and clipped[-1] not in ".!?":
+            clipped += "."
+    return clipped
 
-    if raw_audio[:4] == b"RIFF" or "wav" in mime_type.lower():
+
+def _trim_silence_and_gaps(seg: AudioSegment) -> AudioSegment:
+    """Trim leading/trailing silence and collapse abnormally long mid-clip dead-air pauses."""
+    if len(seg) <= 250:
+        return seg
+    chunk_ms = 40
+    # Bound adaptive threshold between -48 dBFS and -34 dBFS so quiet voices stay intact
+    peak_db = seg.max_dBFS if seg.max_dBFS != float("-inf") else -30.0
+    thresh_db = max(-48.0, min(-34.0, peak_db - 32.0))
+    n_chunks = max(1, (len(seg) + chunk_ms - 1) // chunk_ms)
+    active = []
+    for idx in range(n_chunks):
+        chunk = seg[idx * chunk_ms : min(len(seg), (idx + 1) * chunk_ms)]
+        active.append(chunk.dBFS != float("-inf") and chunk.dBFS >= thresh_db)
+    if not any(active):
+        return seg
+    first_i = active.index(True)
+    last_i = len(active) - 1 - active[::-1].index(True)
+    start_i = max(0, first_i - 2)  # <= 80ms lead
+    end_i = min(n_chunks - 1, last_i + 3)  # <= 120ms tail
+
+    out = AudioSegment.empty()
+    silent_run = 0
+    for idx in range(start_i, end_i + 1):
+        chunk = seg[idx * chunk_ms : min(len(seg), (idx + 1) * chunk_ms)]
+        if active[idx]:
+            silent_run = 0
+            out += chunk
+        else:
+            silent_run += 1
+            if silent_run <= 6:  # cap mid-clip dead-air at ~240ms
+                out += chunk
+    return out if len(out) > 0 else seg
+
+
+def _trim_and_encode_tts_mp3(
+    raw_audio: bytes,
+    mime_type: str = "",
+    max_duration_s: float | None = None,
+) -> tuple[bytes, float]:
+    """Decode raw TTS output, trim silence/dead-air, enforce optional cap, and export 64kbps MP3."""
+    is_mp3 = raw_audio[:3] == b"ID3" or (len(raw_audio) > 2 and raw_audio[0] == 0xFF and (raw_audio[1] & 0xE0) == 0xE0)
+    if is_mp3:
+        seg = AudioSegment.from_mp3(io.BytesIO(raw_audio))
+    elif raw_audio[:4] == b"RIFF" or "wav" in mime_type.lower():
         seg = AudioSegment.from_wav(io.BytesIO(raw_audio))
     else:
         seg = AudioSegment(data=raw_audio, sample_width=2, frame_rate=24000, channels=1)
 
+    seg = _trim_silence_and_gaps(seg)
+    if max_duration_s and max_duration_s > 0.5 and (len(seg) / 1000.0) > max_duration_s:
+        seg = seg[: int(max_duration_s * 1000)].fade_out(150)
+
     out_buf = io.BytesIO()
     seg.export(out_buf, format="mp3", bitrate="64k")
-    return out_buf.getvalue()
+    return out_buf.getvalue(), round(len(seg) / 1000.0, 2)
+
+
+def pcm_or_wav_to_mp3(raw_audio: bytes, mime_type: str = "") -> bytes:
+    mp3_bytes, _ = _trim_and_encode_tts_mp3(raw_audio, mime_type=mime_type)
+    return mp3_bytes
 
 
 def build_crew_system_prompt(
@@ -882,14 +944,20 @@ async def call_gemini_with_fallback(contents, sys_prompt=None, use_search=False,
 
 
 async def synthesize_tts_mp3_with_fallback(text: str, profile: dict[str, str], tone_hint: str = "", lang_hint: str = "") -> bytes:
-    style_prompt = infer_emotion_style(text, profile["base_style"], tone_hint, lang_hint)
-    style_cue = re.sub(r"\s+", " ", style_prompt.replace(".", ",")).strip(" ,")
-    tts_prompt = f"Speak in an authentic Indian Railways walkie-talkie tone ({style_cue}): {text}"
-    cache_key = (profile["gemini_voice"], re.sub(r"\s+", " ", text.strip().lower()), tone_hint or "auto")
+    tts_text = _clamp_reply_for_tts(text, max_sentences=2, max_chars=240)
+    if not tts_text:
+        tts_text = "Radio signal acknowledged."
+    short_cue = infer_emotion_style(tts_text, profile["base_style"], tone_hint, lang_hint)
+    style_cue = re.sub(r"\s+", " ", short_cue.replace(".", ",")).strip(" ,")
+    tts_prompt = f"Speak crisply with natural Indian cadence ({style_cue}): {tts_text}"
+    cache_key = (profile["gemini_voice"], re.sub(r"\s+", " ", tts_text.strip().lower()), tone_hint or "auto")
 
-    if len(text) <= 95 and cache_key in TTS_AUDIO_CACHE:
+    if len(tts_text) <= 95 and cache_key in TTS_AUDIO_CACHE:
         TTS_AUDIO_CACHE.move_to_end(cache_key)
         return TTS_AUDIO_CACHE[cache_key]
+
+    word_count = len(tts_text.split())
+    max_normal_s = max(9.5, min(18.0, max(word_count * 0.65, len(tts_text) / 10.0) + 4.0))
 
     tts_config = types.GenerateContentConfig(
         response_modalities=["AUDIO"],
@@ -907,19 +975,45 @@ async def synthesize_tts_mp3_with_fallback(text: str, profile: dict[str, str], t
     except asyncio.TimeoutError:
         raise HTTPException(status_code=503, detail="Radio frequencies busy across division, please retry in 2 seconds.")
 
+    def _extract_raw_audio(resp_obj) -> tuple[bytes, str]:
+        try:
+            for part in resp_obj.candidates[0].content.parts:
+                if getattr(part, "inline_data", None) and part.inline_data.data:
+                    return part.inline_data.data, (getattr(part, "inline_data", None) and getattr(part.inline_data, "mime_type", "") or "")
+        except Exception:
+            pass
+        return b"", ""
+
     models_to_try = [PRIMARY_TTS_MODEL, FALLBACK_TTS_MODEL]
-    tts_resp = None
+    best_mp3: bytes | None = None
+    best_dur_s: float = 9999.0
     last_err = None
 
     try:
         for idx, tts_model in enumerate(models_to_try):
+            prompt_for_attempt = tts_prompt if idx == 0 else tts_text
             try:
                 tts_resp = await tts_client.aio.models.generate_content(
                     model=tts_model,
-                    contents=tts_prompt,
-                    config=tts_config
+                    contents=prompt_for_attempt,
+                    config=tts_config,
                 )
-                break
+                raw_audio, mime_type = _extract_raw_audio(tts_resp)
+                if not raw_audio:
+                    raise RuntimeError("Empty audio returned by Gemini TTS")
+                cand_mp3, cand_dur = await asyncio.to_thread(
+                    _trim_and_encode_tts_mp3, raw_audio, mime_type, None
+                )
+                if cand_dur < best_dur_s:
+                    best_mp3, best_dur_s = cand_mp3, cand_dur
+                if cand_dur <= max_normal_s:
+                    break
+                print(
+                    f"[TTS DURATION GUARD] {tts_model} produced bloated {cand_dur:.2f}s > {max_normal_s:.2f}s "
+                    f"for {len(tts_text)} chars; retrying bare text on {FALLBACK_TTS_MODEL}"
+                )
+                if idx < len(models_to_try) - 1:
+                    await asyncio.sleep(0.15)
             except Exception as e:
                 last_err = e
                 print(f"[TTS FALLBACK WARNING] {tts_model} failed: {e}")
@@ -929,32 +1023,23 @@ async def synthesize_tts_mp3_with_fallback(text: str, profile: dict[str, str], t
     finally:
         TTS_SEMAPHORE.release()
 
-    if not tts_resp:
+    if not best_mp3:
         raise HTTPException(status_code=500, detail=f"Failed to generate audio from Gemini TTS: {last_err}")
 
-    raw_audio = b""
-    mime_type = ""
-    try:
-        parts = tts_resp.candidates[0].content.parts
-        for part in parts:
-            if getattr(part, "inline_data", None) and part.inline_data.data:
-                raw_audio = part.inline_data.data
-                mime_type = getattr(part.inline_data, "mime_type", "") or ""
-                break
-    except Exception:
-        pass
+    was_duration_capped = False
+    if best_dur_s > max_normal_s + 2.0:
+        was_duration_capped = True
+        print(f"[TTS DURATION CAP] Clamping outlier {best_dur_s:.2f}s -> {max_normal_s:.2f}s")
+        best_mp3, best_dur_s = await asyncio.to_thread(
+            _trim_and_encode_tts_mp3, best_mp3, "audio/mpeg", max_normal_s
+        )
 
-    if not raw_audio:
-        raise HTTPException(status_code=500, detail="Empty audio returned by Gemini TTS")
-
-    mp3_bytes = await asyncio.to_thread(pcm_or_wav_to_mp3, raw_audio, mime_type)
-
-    if len(text) <= 95:
-        TTS_AUDIO_CACHE[cache_key] = mp3_bytes
+    if len(tts_text) <= 95 and (not was_duration_capped) and best_dur_s <= max_normal_s:
+        TTS_AUDIO_CACHE[cache_key] = best_mp3
         if len(TTS_AUDIO_CACHE) > MAX_TTS_CACHE_ITEMS:
             TTS_AUDIO_CACHE.popitem(last=False)
 
-    return mp3_bytes
+    return best_mp3
 
 
 # ==============================================================================
@@ -1089,9 +1174,7 @@ AUDIO TURN OUTPUT FORMAT:
         raw_reply = str(parsed.get("reply") or "Radio signal acknowledged.").strip()
         voice_style = str(parsed.get("voice_style") or "").strip()
 
-        cleaned = re.sub(r"\*+", "", raw_reply)
-        cleaned = re.sub(r"#+", "", cleaned)
-        cleaned = re.sub(r"\s+", " ", cleaned).strip()
+        cleaned = _clamp_reply_for_tts(raw_reply) or "Radio signal acknowledged."
 
         profile = resolve_voice_profile(str(ctx.get("voice_id") or ""), role, detected_gender)
         mp3_bytes = await synthesize_tts_mp3_with_fallback(
@@ -1210,9 +1293,7 @@ AUDIO TURN OUTPUT FORMAT:
         raw_reply = str(parsed.get("reply") or "Radio signal acknowledged.").strip()
         voice_style = str(parsed.get("voice_style") or "").strip()
 
-        cleaned = re.sub(r"\*+", "", raw_reply)
-        cleaned = re.sub(r"#+", "", cleaned)
-        cleaned = re.sub(r"\s+", " ", cleaned).strip()
+        cleaned = _clamp_reply_for_tts(raw_reply) or "Radio signal acknowledged."
 
         if voice_style:
             USER_LAST_TONE[user_auth["license_key"]] = voice_style
@@ -1309,9 +1390,7 @@ async def generate_role_chat_response(
         )
 
         raw_reply = response.text if (response and response.text) else "Radio signal acknowledged."
-        cleaned = re.sub(r"\*+", "", raw_reply)
-        cleaned = re.sub(r"#+", "", cleaned)
-        cleaned = re.sub(r"\s+", " ", cleaned).strip()
+        cleaned = _clamp_reply_for_tts(raw_reply) or "Radio signal acknowledged."
 
         return {"reply": cleaned}
     except HTTPException:
