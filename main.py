@@ -381,6 +381,153 @@ def build_compact_llm_context(role: str, ctx: dict) -> dict:
     }
 
 
+_SLANG_STYLE_GUIDES: dict[str, str] = {
+    "madurai": "Madurai Tamil slang (lively southern warmth: 'என்னய்யா', 'மாப்ள/பா', 'வந்தாச்சுப்ள', 'சரிப்ள', 'அப்படித்தானே')",
+    "chennai": "Chennai/Madras Tamil slang (breezy urban vibe: 'என்ன பாஸ்/மச்சி', 'செம', 'கலக்கல்', 'நைனா', 'பக்கா')",
+    "coimbatore": "Coimbatore/Kongu Tamil slang (polite rhythmic Kongu endings: 'ஏனுங்க', 'சரிங்க', 'வந்துட்டீங்களா', 'பாருங்கோ', 'நல்லாருக்கிங்களா')",
+    "tirunelveli": "Tirunelveli/Nellai Tamil slang (warm southern Nellai touch: 'அண்ணாச்சி', 'ஏலே/லே', 'சரிடே', 'வாரியா', 'இருக்குடே')",
+    "mumbai": "Mumbai/Bambaiya Hindi slang (breezy 'अरे भाई/बिडू', 'एकदम झकास', 'बिंदास')",
+    "delhi": "Delhi/North Hindi casual slang (lively 'भाई/यार', 'बढ़िया सीन है', 'मस्त')",
+    "desi": "Desi/UP-Bhojpuri Hindi casual slang (warm 'भैया/बबुआ', 'एकदम गजब', 'बिल्कुल बढ़िया')",
+    "telangana": "Telangana/Hyderabadi Telugu slang (breezy 'ఏంది రా', 'మస్తు', 'లైట్ తీస్కో', 'భలే')",
+    "andhra": "Coastal/Andhra Telugu casual slang (warm 'ఏమండీ/బావా', 'సూపర్ అండి', 'అంతేలే')",
+    "kochi": "Kochi/Ernakulam Malayalam slang (breezy 'അളിയാ', 'സീൻ ഇല്ല', 'പൊളി')",
+    "malabar": "Malabar/Kozhikode Malayalam slang (warm 'ചങ്ങായി', 'സൂപ്പർ', 'ബേശായി')",
+    "thrissur": "Thrissur Malayalam slang (playful 'ഗഡി', 'പൊളിച്ചു', 'എന്താപ്പാ')",
+    "bengaluru": "Bengaluru/Old Mysuru Kannada slang (breezy 'ಮಚ್ಚಾ/ಗುರು', 'ಸಕ್ಕತ್', 'ಆರಾಮಾ')",
+    "north_karnataka": "North Karnataka Kannada slang (warm 'ಏನ್ರೀಪಾ', 'ಭಾರಿ', 'ಹೌದ್ರಿ')",
+    "coastal_karnataka": "Coastal/Mangaluru-Kundapura Kannada casual slang (warm 'ಮಾರಾಯ್ರೆ', 'ಭಾರಿ ಲಾಯಕ್', 'ಸರಿ')",
+    "casual": "playful local regional/colloquial slang in the selected language",
+}
+
+_SLANG_ALIAS_MAP: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("tirunelveli", ("tirunelveli", "nellai", "திருநெல்வேலி", "நெல்லை")),
+    ("coimbatore", ("coimbatore", "kovai", "kongu", "கோயம்புத்தூர்", "கோவை", "கொங்கு")),
+    ("madurai", ("madurai", "மதுரை")),
+    ("chennai", ("chennai", "madras", "சென்னை", "மெட்ராஸ்")),
+    ("mumbai", ("mumbai", "bambaiya", "tapori", "bombay", "मुंबई", "टपोरी")),
+    ("delhi", ("delhi", "dilli", "दिल्ली")),
+    ("desi", ("desi", "bhojpuri", "bihari", "देसी", "भोजपुरी")),
+    ("telangana", ("telangana", "hyderabad", "hyderabadi", "తెలంగాణ", "హైదరాబాదీ", "హైదరాబాద్")),
+    ("andhra", ("andhra", "rayalaseema", "guntur", "vijayawada", "ఆంధ్ర", "రాయలసీమ")),
+    ("kochi", ("kochi", "cochin", "ernakulam", "കൊച്ചി", "എറണാകുളം")),
+    ("malabar", ("malabar", "kozhikode", "calicut", "kannur", "മലബാർ", "കോഴിക്കോട്", "കണ്ണൂർ")),
+    ("thrissur", ("thrissur", "trichur", "തൃശ്ശൂർ")),
+    ("bengaluru", ("bengaluru", "bangalore", "mysuru", "mysore", "ಬೆಂಗಳೂರು", "ಮೈಸೂರು")),
+    ("north_karnataka", ("north karnataka", "hubballi", "hubli", "dharwad", "ಉತ್ತರ ಕರ್ನಾಟಕ", "ಹುಬ್ಬಳ್ಳಿ", "ಧಾರವಾಡ")),
+    ("coastal_karnataka", ("mangaluru", "mangalore", "kundapura", "udupi", "ಮಂಗಳೂರು", "ಕುಂದಾಪುರ")),
+)
+
+
+def _detect_target_slang_role(text_low: str) -> str:
+    import re as _re
+    if any(t in text_low for t in ("all crew", "everyone", "everybody", "ellaarum", "எல்லாரும்", "sabhi")):
+        return ""
+    if any(t in text_low for t in ("station master", "station-master", "ஸ்டேஷன் மாஸ்டர்", "स्टेशन मास्टर")) or _re.search(r"\bsm\b", text_low):
+        return "station_master"
+    if any(t in text_low for t in ("guard", "கார்டு", "கார்ட்", "गार्ड")):
+        return "guard"
+    if _re.search(r"\balp\b", text_low) or any(t in text_low for t in ("assistant loco", "assistant pilot", "ஏஎல்பி", "एएलपी")):
+        return "alp"
+    if _re.search(r"\b(?:ttr|tte)\b", text_low) or any(t in text_low for t in ("ticket examiner", "டிடிஆರ್", "टीटीई")):
+        return "ttr"
+    return ""
+
+
+def detect_slang_voice_command(user_text: str, current_role: str = "guard", selected_language: str = "") -> dict | None:
+    """Detect voice command to switch regional/casual slang or reset back to normal/standard."""
+    import re as _re
+    t = _re.sub(r"\s+", " ", (user_text or "").strip().lower())
+    if not t:
+        return None
+    target_role = _detect_target_slang_role(t)
+    scope = "role" if target_role else "global"
+
+    explicit_reset_phrases = (
+        "reset slang", "clear slang", "stop slang", "no slang", "turn off slang", "off slang",
+        "remove slang", "disable slang", "cancel slang", "slang off", "slang vendam", "slang venam",
+        "slang podhum", "slang band", "slang aapu", "normal slang", "standard slang",
+        "back to normal slang", "back to standard", "normal-ah pes", "normal ah pes", "normal-la pes",
+        "speak normally", "talk normally", "regular voice", "standard speech", "normal mode",
+        "sadharana tamil", "நார்மலா பேச", "நார்மல் தமிழ்", "சாதாரணமா பேச", "சாதாரண தமிழ்",
+        "நார்மல் ஸ்லாங்", "ஸ்லாங் வேண்டாம்", "ஸ்லாங் வேணாம்", "ஸ்லாங் நிறுத்து", "ஸ்லாங் போதும்",
+        "स्लैंग बंद", "स्लैंग हटाओ", "नॉर्मल बोल", "नॉर्मल हिंदी",
+        "నో స్లాంగ్", "నార్మల్ గా మాట్లాడ", "సాధారణంగా మాట్లాడ",
+        "സ്ലാംഗ് വേണ്ട", "സാധാരണ പോലെ സംസാരിക്ക", "ಸ್ಲ್ಯಾಂಗ್ ಬೇಡ", "ನಾರ್ಮಲ್ ಆಗಿ ಮಾತಾಡ",
+    )
+    if any(p in t for p in explicit_reset_phrases):
+        return {"action": "reset", "slang": "", "scope": scope, "target_role": target_role}
+
+    explicit_slang_noun = any(
+        c in t for c in ("slang", "ஸ்லாங்", "स्लैंग", "స్లాంగ్", "സ്ലാംഗ്", "ಸ್ಲ್ಯಾಂಗ್", "bashai", "baashai", "பாஷை", "bhasha", "dialect", "lingo")
+    )
+    lang_speech_cue = any(
+        w in t for w in ("tamil", "தமிழ்", "hindi", "हिंदी", "telugu", "తెలుగు", "malayalam", "മലയാളം", "kannada", "ಕನ್ನಡ")
+    ) and any(
+        v in t for v in ("pes", "பேச", "speak", "talk", "bol", "baat", "maatlad", "samsar", "matad", "switch", "change", "maath", "mathu", "use ", "set ", "vai", "tone", "style")
+    )
+    if not (explicit_slang_noun or lang_speech_cue):
+        return None
+
+    op_words = ("signal", "starter", "home signal", "369", "line clear", "timetable", "schedule", "platform", "crossing", "overtake", "block")
+    if (not explicit_slang_noun) and any(op in t for op in op_words):
+        return None
+
+    for slang_id, aliases in _SLANG_ALIAS_MAP:
+        if any(a in t for a in aliases):
+            return {"action": "set", "slang": slang_id, "scope": scope, "target_role": target_role}
+
+    generic_markers = ("local", "regional", "casual", "street", "mass", "folk", "ooru", "namma", "லோக்கல்", "ஊரு", "लोकल", "లోకల్", "ലോക്കൽ", "ಲೋಕಲ್", "change", "switch", "use", "set", "மாத்து", "बदलो")
+    if explicit_slang_noun and any(g in t for g in generic_markers):
+        return {"action": "set", "slang": "casual", "scope": scope, "target_role": target_role}
+    return None
+
+
+def resolve_active_slang(ctx: dict | None, role: str) -> str:
+    """Resolve effective slang key from payload active_slang / per-role slang_state map."""
+    if not isinstance(ctx, dict):
+        return ""
+    role_l = str(role or "guard").strip().lower()
+    st = ctx.get("slang_state")
+    if isinstance(st, dict):
+        rmap = st.get("role_slang")
+        if isinstance(rmap, dict) and role_l in rmap:
+            rov = str(rmap.get(role_l) or "").strip().lower()
+            if rov in ("standard", "normal", "none", "off"):
+                return ""
+            if rov:
+                return rov
+        g_act = str(st.get("active_slang") or "").strip().lower()
+        if g_act not in ("", "standard", "normal", "none", "off"):
+            return g_act
+    direct = str(ctx.get("active_slang") or "").strip().lower()
+    return "" if direct in ("", "standard", "normal", "none", "off") else direct
+
+
+def _is_official_operational_query(user_text: str, telemetry: dict | None = None) -> bool:
+    """Return True for timetable, signals, block holds, T/369(3b), cab prep, speed, rolling stock, or proactive scenario events."""
+    tele = telemetry if isinstance(telemetry, dict) else {}
+    if tele.get("event_type"):
+        return True
+    t = (user_text or "").strip().lower()
+    if not t:
+        return False
+    official_tokens = (
+        "signal", "சிக்னல்", "सिग्नल", "సిగ్నల్", "സിഗ്നൽ", "ಸಿಗ್ನಲ್",
+        "starter", "ஸ்டார்டர்", "home", "distant", "red", "ரெட்", "sivappu", "சிவப்பு", "yellow", "green", "aspect",
+        "369", "t/369", "authority", "அத்தாரிட்டி", "caution", "line clear", "லைன் கிளியர்", "block", "பிளாக்",
+        "timetable", "schedule", "time table", "eta", "arrival", "departure", "halt", "platform", "பிளாட்ஃபார்ம்",
+        "loop line", "main line", "point", "crossing", "overtake", "preceding", "clearance", "கிளியரன்ஸ்",
+        "cab prep", "prep", "ready to start", "all right", "tail lamp", "lv board", "brake", "பிரேக்", "ब्रेक",
+        "bp", "fp", "notch", "throttle", "speed", "ஸ்பீட்", "स्पीड", "limit", "overspeed", "emergency",
+        "panto", "vcb", "dj ", "headlight", "marker", "flasher", "wiper", "horn", "bell", "sander",
+        "wap", "wag", "wdp", "wdg", "wdm", "memu", "lhb", "icf", "loco", "consist", "rake", "rolling stock",
+        "ticket", "டிக்கெட்", "coach", "berth", "passenger", "delay", "லேட்", "late", "late-ah", "scenario",
+        "next stop", "next station", "eppo", "எப்போ", "எப்போது", "when will we reach", "time enna", "timing",
+    )
+    return any(tok in t for tok in official_tokens)
+
+
 class VoiceRequest(BaseModel):
     model_config = {"extra": "allow"}
     text: str
@@ -831,6 +978,7 @@ def build_crew_system_prompt(
     communicated: list,
     telemetry: dict = None,
     extra_ctx: dict = None,
+    speech_text: str = "",
 ) -> str:
     telemetry = telemetry or {}
     extra_ctx = extra_ctx or {}
@@ -913,6 +1061,27 @@ def build_crew_system_prompt(
         vibe_rule = """PERSONALITY:
 - Match implied gender (Sir -> Male; Madam/flirting -> lively ~25yo young-adult woman) and LP's mood cleanly."""
 
+    effective_slang = resolve_active_slang(extra_ctx, role)
+    live_slang_cmd = detect_slang_voice_command(speech_text, current_role=role, selected_language=selected_language) if speech_text else None
+    if live_slang_cmd:
+        if live_slang_cmd["action"] == "reset" and (live_slang_cmd["scope"] == "global" or live_slang_cmd.get("target_role") == str(role or "").strip().lower()):
+            effective_slang = ""
+        elif live_slang_cmd["action"] == "set" and (live_slang_cmd["scope"] == "global" or live_slang_cmd.get("target_role") == str(role or "").strip().lower()):
+            effective_slang = live_slang_cmd.get("slang") or "casual"
+    slang_desc = _SLANG_STYLE_GUIDES.get(effective_slang, f"{effective_slang} regional slang") if effective_slang else ""
+    known_official = _is_official_operational_query(speech_text, telemetry) if (speech_text or telemetry.get("event_type")) else None
+    if known_official is True:
+        slang_rule = f"14. SLANG GATE: Official/operational query — respond crisply in standard {selected_language} without heavy slang."
+    elif known_official is False and effective_slang:
+        slang_rule = f"14. SLANG ({effective_slang.upper()}): Reply naturally in {slang_desc} for {selected_language}, keeping station/train/rail terms clear."
+    elif effective_slang:
+        slang_rule = (
+            f"14. SLANG ({effective_slang.upper()}): Casual chat uses {slang_desc} in {selected_language} (station/train terms clear); "
+            f"official/timetable/signal/T.369 turns stay crisp standard (if asked to switch/reset slang now, adapt immediately)."
+        )
+    else:
+        slang_rule = "14. VOICE SLANG: Official turns stay crisp; if asked by voice to switch/reset slang, apply only to casual chat."
+
     return f"""
 You are an authentic, lively Indian Railways {role.upper()} ({gender_identity}) talking on walkie-talkie with Loco Pilot {lp_name}.
 Player Train: {train_name} | Final Dest: {final_dest} | Language: {selected_language}.
@@ -944,6 +1113,7 @@ STRICT RULES:
 11. TIME & TECH TERMS: Expand time with "Hours" (e.g., "16:46 Hours"). Keep technical railway words in English (Line clear, starter signal, home signal, section, block, point, loop line, brake pipe, emergency brake, green aspect, red aspect, proceed, platform).
 12. SELECTIVE "OVER": ONLY end with "Over" for STRICT OFFICIAL RAILWAY OPERATIONAL TRANSMISSIONS. NEVER add "Over" for casual talk, greetings, jokes, roasting, flirting, personal/GK/weather/sports questions, or singing!
 13. Keep responses punchy (1-2 sentences max).
+{slang_rule}
 
 LIVE CONTEXT DATA:
 STATION_INST:{station_inst_json}
@@ -1602,6 +1772,7 @@ AUDIO TURN OUTPUT FORMAT:
         voice_style = str(parsed.get("voice_style") or "").strip()
 
         is_song_turn = _is_song_or_lyric_text(user_text, raw_reply)
+        detected_slang_cmd = detect_slang_voice_command(user_text, current_role=role, selected_language=selected_language)
         cleaned = _clamp_reply_for_tts(
             raw_reply,
             allow_lyrics=is_song_turn,
@@ -1642,6 +1813,7 @@ AUDIO TURN OUTPUT FORMAT:
             headers={
                 "X-User-Text": quote(user_text[:300]),
                 "X-Reply-Text": quote(cleaned[:600]),
+                "X-Detected-Slang": quote(json.dumps(detected_slang_cmd) if detected_slang_cmd else ""),
                 "X-Remaining-Credits": str(max(0, remaining)),
                 "X-Guardrail-Resynth-Token": resynth_tok,
                 **_build_diag_headers(llm_diag, tts_diag),
@@ -1844,6 +2016,7 @@ async def generate_role_chat_response(
             communicated=payload.communicated,
             telemetry=telemetry,
             extra_ctx=extra,
+            speech_text=safe_speech,
         )
 
         user_msg = f"Loco Pilot {payload.lp_name}: {safe_speech}"
