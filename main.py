@@ -40,7 +40,8 @@ ADMIN_SECRET_KEY = os.getenv("ADMIN_SECRET_KEY")
 SESSION_SIGNING_SECRET = os.getenv("SESSION_SIGNING_SECRET") or ADMIN_SECRET_KEY or "tuf-commercial-secret-2026"
 
 PRIMARY_LLM_MODEL = os.getenv("PRIMARY_LLM_MODEL", "gemini-3.8-flash")
-FALLBACK_LLM_MODEL = os.getenv("FALLBACK_LLM_MODEL", "gemini-3.8-flash-lite")
+FALLBACK_LLM_MODEL = os.getenv("FALLBACK_LLM_MODEL", "gemini-3.8-flash")
+GUARANTEED_SAFE_LLM_MODEL = "gemini-3.8-flash"
 PRIMARY_TTS_MODEL = os.getenv("PRIMARY_TTS_MODEL", "gemini-3.8-flash-lite-tts")
 FALLBACK_TTS_MODEL = os.getenv("FALLBACK_TTS_MODEL", "gemini-3.8-flash-tts")
 GOOGLE_CLOUD_TTS_API_KEY = os.getenv("GOOGLE_CLOUD_TTS_API_KEY") or GEMINI_API_KEY or ""
@@ -711,8 +712,25 @@ def infer_emotion_style(text: str, base_style: str, cached_tone: str = "", lang_
     return "crisp, natural, lively Indian conversational pace"
 
 
-def _clamp_reply_for_tts(text: str, max_sentences: int = 2, max_chars: int = 200) -> str:
-    """Keep spoken replies strictly clean dialogue (1-2 sentences, <=200 chars, zero stage cues)."""
+def _is_song_or_lyric_text(user_text: str = "", reply_text: str = "") -> bool:
+    u_low = (user_text or "").lower()
+    r_low = (reply_text or "").lower()
+    if any(tok in u_low for tok in ("sing", "song", "lyric", "paatu", "paadu", "paattu", "பாடு", "பாட்டு", "gaana", "gaao", "haadu", "paaduka")):
+        return True
+    if any(tok in r_low for tok in ("la la", "lalala", "♪", "♫")):
+        return True
+    if ("..." in (reply_text or "") or "…" in (reply_text or "")) and (reply_text or "").count(",") >= 1:
+        return True
+    return False
+
+
+def _clamp_reply_for_tts(
+    text: str,
+    max_sentences: int = 2,
+    max_chars: int = 200,
+    allow_lyrics: bool = False,
+) -> str:
+    """Keep spoken replies strictly clean dialogue (1-2 sentences, <=200 chars; <=360 chars for singing/lyrics; preserve mid-line ellipsis)."""
     clean = re.sub(r"\*+|#+", "", str(text or ""))
     # Strip echoed stage directions/brackets if LLM leaked any (preserve T/369(3b))
     clean = re.sub(r"\[[^\]]*\]", " ", clean)
@@ -720,24 +738,33 @@ def _clamp_reply_for_tts(text: str, max_sentences: int = 2, max_chars: int = 200
     clean = re.sub(r"\s+", " ", clean).strip()
     if not clean:
         return ""
-    sentences = re.split(r"(?<=[.!?])\s+", clean)
+
+    is_lyrics = bool(allow_lyrics or _is_song_or_lyric_text("", clean))
+    eff_max_chars = max(max_chars, 360) if is_lyrics else max_chars
+
+    # Protect '...' and unicode ellipsis so mid-line ellipsis NEVER acts as a sentence split boundary
+    sentinel = "\uE000"
+    protected = re.sub(r"\.{2,}|…", sentinel, clean)
+    sentences = re.split(r"(?<=[.!?])\s+", protected)
     clipped = " ".join(sentences[:max_sentences]).strip()
-    if len(clipped) > max_chars:
-        cut = clipped[:max_chars].rsplit(" ", 1)[0].strip()
-        clipped = (cut or clipped[:max_chars]).rstrip(" ,;:-")
+    clipped = clipped.replace(sentinel, "...")
+
+    if len(clipped) > eff_max_chars:
+        cut = clipped[:eff_max_chars].rsplit(" ", 1)[0].strip()
+        clipped = (cut or clipped[:eff_max_chars]).rstrip(" ,;:-")
         if clipped and clipped[-1] not in ".!?":
-            clipped += "."
+            clipped += "..." if is_lyrics else "."
     return clipped
 
 
 def _trim_silence_and_gaps(seg: AudioSegment) -> AudioSegment:
-    """Trim leading/trailing silence and collapse abnormally long mid-clip dead-air pauses."""
+    """Trim leading/trailing silence cleanly without chopping natural singing/conversational pacing."""
     if len(seg) <= 250:
         return seg
     chunk_ms = 40
-    # Bound adaptive threshold between -48 dBFS and -34 dBFS so quiet voices stay intact
+    # Bound adaptive threshold between -50 dBFS and -38 dBFS so soft sung/spoken tails stay smooth
     peak_db = seg.max_dBFS if seg.max_dBFS != float("-inf") else -30.0
-    thresh_db = max(-48.0, min(-34.0, peak_db - 32.0))
+    thresh_db = max(-50.0, min(-38.0, peak_db - 34.0))
     n_chunks = max(1, (len(seg) + chunk_ms - 1) // chunk_ms)
     active = []
     for idx in range(n_chunks):
@@ -759,7 +786,7 @@ def _trim_silence_and_gaps(seg: AudioSegment) -> AudioSegment:
             out += chunk
         else:
             silent_run += 1
-            if silent_run <= 5:  # cap mid-clip dead-air at ~200ms
+            if silent_run <= 6:  # cap mid-clip dead-air at ~240ms
                 out += chunk
     return out if len(out) > 0 else seg
 
@@ -934,9 +961,11 @@ async def call_gemini_with_fallback(
     diag_out: dict | None = None,
 ):
     tools = [types.Tool(google_search=types.GoogleSearch())] if (use_search and not json_mode) else None
-    models_to_try = [PRIMARY_LLM_MODEL]
-    if FALLBACK_LLM_MODEL and FALLBACK_LLM_MODEL != PRIMARY_LLM_MODEL:
-        models_to_try.append(FALLBACK_LLM_MODEL)
+    models_to_try: list[str] = []
+    for cand in (PRIMARY_LLM_MODEL, FALLBACK_LLM_MODEL, GUARANTEED_SAFE_LLM_MODEL):
+        m = str(cand or "").strip()
+        if m and m not in models_to_try:
+            models_to_try.append(m)
 
     last_err = None
     attempted: list[dict] = []
@@ -1112,19 +1141,30 @@ def _lang_bucket_backend(lang_hint: str, text: str = "") -> str:
     return "en"
 
 
-_CLOUD_TTS_VOICE_MAP: dict[tuple[str, str], tuple[str, str]] = {
-    ("en", "female"): ("en-IN", "en-IN-Wavenet-D"),
-    ("en", "male"): ("en-IN", "en-IN-Wavenet-B"),
-    ("hi", "female"): ("hi-IN", "hi-IN-Wavenet-A"),
-    ("hi", "male"): ("hi-IN", "hi-IN-Wavenet-B"),
-    ("ta", "female"): ("ta-IN", "ta-IN-Wavenet-A"),
-    ("ta", "male"): ("ta-IN", "ta-IN-Wavenet-B"),
-    ("te", "female"): ("te-IN", "te-IN-Standard-A"),
-    ("te", "male"): ("te-IN", "te-IN-Standard-B"),
-    ("ml", "female"): ("ml-IN", "ml-IN-Wavenet-A"),
-    ("ml", "male"): ("ml-IN", "ml-IN-Wavenet-B"),
-    ("kn", "female"): ("kn-IN", "kn-IN-Wavenet-A"),
-    ("kn", "male"): ("kn-IN", "kn-IN-Wavenet-B"),
+_CLOUD_TTS_VOICE_MAP: dict[tuple[str, str], tuple[str, list[str]]] = {
+    ("en", "female"): ("en-IN", ["en-IN-Chirp3-HD-Zephyr", "en-IN-Neural2-A", "en-IN-Wavenet-D"]),
+    ("en", "male"): ("en-IN", ["en-IN-Chirp3-HD-Orus", "en-IN-Neural2-B", "en-IN-Wavenet-B"]),
+    ("hi", "female"): ("hi-IN", ["hi-IN-Chirp3-HD-Aoede", "hi-IN-Neural2-A", "hi-IN-Wavenet-A"]),
+    ("hi", "male"): ("hi-IN", ["hi-IN-Chirp3-HD-Charon", "hi-IN-Neural2-B", "hi-IN-Wavenet-B"]),
+    ("ta", "female"): ("ta-IN", ["ta-IN-Chirp3-HD-Zephyr", "ta-IN-Wavenet-A"]),
+    ("ta", "male"): ("ta-IN", ["ta-IN-Chirp3-HD-Charon", "ta-IN-Wavenet-B"]),
+    ("te", "female"): ("te-IN", ["te-IN-Chirp3-HD-Leda", "te-IN-Standard-A"]),
+    ("te", "male"): ("te-IN", ["te-IN-Chirp3-HD-Fenrir", "te-IN-Standard-B"]),
+    ("ml", "female"): ("ml-IN", ["ml-IN-Chirp3-HD-Aoede", "ml-IN-Wavenet-A"]),
+    ("ml", "male"): ("ml-IN", ["ml-IN-Chirp3-HD-Charon", "ml-IN-Wavenet-B"]),
+    ("kn", "female"): ("kn-IN", ["kn-IN-Chirp3-HD-Leda", "kn-IN-Wavenet-A"]),
+    ("kn", "male"): ("kn-IN", ["kn-IN-Chirp3-HD-Fenrir", "kn-IN-Wavenet-B"]),
+}
+
+_CLOUD_TTS_ROLE_CHIRP_SPEAKER: dict[tuple[str, str], str] = {
+    ("guard", "female"): "Aoede",
+    ("station_master", "female"): "Zephyr",
+    ("ttr", "female"): "Leda",
+    ("alp", "female"): "Zephyr",
+    ("alp", "male"): "Puck",
+    ("ttr", "male"): "Fenrir",
+    ("guard", "male"): "Charon",
+    ("station_master", "male"): "Orus",
 }
 
 
@@ -1139,35 +1179,52 @@ async def _synthesize_cloud_tts_mp3(text: str, profile: dict[str, str], lang_hin
         gender_l = "male"
 
     bucket = _lang_bucket_backend(lang_hint, text)
-    lang_code, voice_name = _CLOUD_TTS_VOICE_MAP.get((bucket, gender_l), ("en-IN", "en-IN-Wavenet-D" if gender_l == "female" else "en-IN-Wavenet-B"))
+    lang_code, base_candidates = _CLOUD_TTS_VOICE_MAP.get(
+        (bucket, gender_l),
+        ("en-IN", ["en-IN-Chirp3-HD-Zephyr", "en-IN-Neural2-A", "en-IN-Wavenet-D"] if gender_l == "female" else ["en-IN-Chirp3-HD-Orus", "en-IN-Neural2-B", "en-IN-Wavenet-B"]),
+    )
     ssml_gender = "FEMALE" if gender_l == "female" else "MALE"
 
+    # Match role speaker on Chirp3-HD while keeping Neural2 -> Wavenet/Standard -> generic fallbacks
+    role_speaker = _CLOUD_TTS_ROLE_CHIRP_SPEAKER.get((role_l, gender_l))
+    voice_candidates: list[str | None] = []
+    if role_speaker:
+        voice_candidates.append(f"{lang_code}-Chirp3-HD-{role_speaker}")
+    for vc in base_candidates:
+        if role_speaker and "Chirp3-HD" in vc:
+            continue
+        if vc not in voice_candidates:
+            voice_candidates.append(vc)
+    voice_candidates.append(None)  # final generic languageCode + ssmlGender fallback
+
     if gender_l == "female":
-        pitch, speaking_rate = 1.5, 1.06
+        pitch, speaking_rate = 0.8, 1.04
     else:
         role_tuning = {
-            "alp": (0.5, 1.06),
-            "ttr": (0.0, 1.03),
-            "guard": (-1.5, 0.98),
-            "station_master": (-2.5, 0.97),
+            "alp": (0.3, 1.04),
+            "ttr": (0.0, 1.02),
+            "guard": (-0.8, 0.98),
+            "station_master": (-1.2, 0.97),
         }
-        pitch, speaking_rate = role_tuning.get(role_l, (0.0, 1.02))
+        pitch, speaking_rate = role_tuning.get(role_l, (0.0, 1.00))
 
     url = f"{CLOUD_TTS_ENDPOINT}?key={api_key}"
     http_client = _get_cloud_tts_http()
+    last_cloud_err = "Cloud TTS failed without audio"
 
-    for use_named_voice in (True, False):
+    for cand_voice in voice_candidates:
         voice_obj = {"languageCode": lang_code, "ssmlGender": ssml_gender}
-        if use_named_voice and voice_name:
-            voice_obj["name"] = voice_name
+        if cand_voice:
+            voice_obj["name"] = cand_voice
+        audio_cfg: dict = {"audioEncoding": "MP3", "speakingRate": speaking_rate}
+        # Chirp3-HD rejects pitch != 0 with HTTP 400; Neural2/Wavenet accept subtle pitch tuning
+        if cand_voice and "Chirp3-HD" not in cand_voice and pitch != 0.0:
+            audio_cfg["pitch"] = pitch
+
         body = {
             "input": {"text": text},
             "voice": voice_obj,
-            "audioConfig": {
-                "audioEncoding": "MP3",
-                "speakingRate": speaking_rate,
-                "pitch": pitch,
-            },
+            "audioConfig": audio_cfg,
         }
         resp = await asyncio.wait_for(http_client.post(url, json=body), timeout=CLOUD_TTS_TIMEOUT_S)
         if resp.status_code == 200:
@@ -1177,11 +1234,12 @@ async def _synthesize_cloud_tts_mp3(text: str, profile: dict[str, str], lang_hin
                 raise RuntimeError("Cloud TTS returned empty audioContent")
             raw_mp3 = base64.b64decode(b64_audio)
             return await asyncio.to_thread(_trim_and_encode_tts_mp3, raw_mp3, "audio/mpeg", HARD_MAX_TTS_SECONDS)
-        if resp.status_code == 400 and use_named_voice:
-            # Retry cleanly once without specific voice name so Cloud TTS picks valid language/gender voice
+        last_cloud_err = f"HTTP {resp.status_code}: {resp.text[:160]}"
+        if resp.status_code in (400, 404) and cand_voice is not None:
+            # Immediate fallback to next natural tier (Chirp3-HD -> Neural2 -> Wavenet/Standard -> generic)
             continue
-        raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:160]}")
-    raise RuntimeError("Cloud TTS failed without audio")
+        raise RuntimeError(last_cloud_err)
+    raise RuntimeError(last_cloud_err)
 
 
 def append_fallback_debug_log(entry: dict) -> None:
@@ -1239,8 +1297,9 @@ async def synthesize_tts_mp3_with_fallback(
     tone_hint: str = "",
     lang_hint: str = "",
     diag_out: dict | None = None,
+    allow_lyrics: bool = False,
 ) -> bytes:
-    tts_text = _clamp_reply_for_tts(text, max_sentences=2, max_chars=200)
+    tts_text = _clamp_reply_for_tts(text, max_sentences=2, max_chars=200, allow_lyrics=allow_lyrics)
     if not tts_text:
         tts_text = "Radio signal acknowledged."
     # Pass ONLY pure spoken dialogue text to Gemini TTS (zero prompt/instruction/style text in contents
@@ -1552,7 +1611,11 @@ AUDIO TURN OUTPUT FORMAT:
         raw_reply = str(parsed.get("reply") or "Radio signal acknowledged.").strip()
         voice_style = str(parsed.get("voice_style") or "").strip()
 
-        cleaned = _clamp_reply_for_tts(raw_reply) or "Radio signal acknowledged."
+        is_song_turn = _is_song_or_lyric_text(user_text, raw_reply)
+        cleaned = _clamp_reply_for_tts(
+            raw_reply,
+            allow_lyrics=is_song_turn,
+        ) or "Radio signal acknowledged."
 
         profile = resolve_voice_profile(str(ctx.get("voice_id") or ""), role, detected_gender)
         mp3_bytes = await synthesize_tts_mp3_with_fallback(
@@ -1561,6 +1624,7 @@ AUDIO TURN OUTPUT FORMAT:
             tone_hint=voice_style,
             lang_hint=selected_language,
             diag_out=tts_diag,
+            allow_lyrics=is_song_turn,
         )
 
         if await request.is_disconnected():
@@ -1690,7 +1754,10 @@ AUDIO TURN OUTPUT FORMAT:
         raw_reply = str(parsed.get("reply") or "Radio signal acknowledged.").strip()
         voice_style = str(parsed.get("voice_style") or "").strip()
 
-        cleaned = _clamp_reply_for_tts(raw_reply) or "Radio signal acknowledged."
+        cleaned = _clamp_reply_for_tts(
+            raw_reply,
+            allow_lyrics=_is_song_or_lyric_text(user_text, raw_reply),
+        ) or "Radio signal acknowledged."
 
         if voice_style:
             USER_LAST_TONE[user_auth["license_key"]] = voice_style
@@ -1802,7 +1869,10 @@ async def generate_role_chat_response(
         )
 
         raw_reply = response.text if (response and response.text) else "Radio signal acknowledged."
-        cleaned = _clamp_reply_for_tts(raw_reply) or "Radio signal acknowledged."
+        cleaned = _clamp_reply_for_tts(
+            raw_reply,
+            allow_lyrics=_is_song_or_lyric_text(safe_speech, raw_reply),
+        ) or "Radio signal acknowledged."
 
         append_fallback_debug_log({
             "request_id": "",
