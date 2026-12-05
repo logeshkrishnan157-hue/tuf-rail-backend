@@ -5,6 +5,7 @@ import hmac
 import hashlib
 import base64
 import time
+import uuid
 import asyncio
 import traceback
 import json
@@ -56,6 +57,10 @@ IP_RATE_LIMIT: dict[str, list[float]] = {}
 
 TTS_AUDIO_CACHE: OrderedDict[tuple[str, str, str], bytes] = OrderedDict()
 MAX_TTS_CACHE_ITEMS = 400
+MAX_UPLOAD_BYTES = 2 * 1024 * 1024
+MAX_SPEECH_CHARS = 600
+USED_RESYNTH_TOKENS: OrderedDict[str, float] = OrderedDict()
+MAX_USED_RESYNTH_ITEMS = 2000
 
 LEGACY_VOICE_MAP: dict[str, dict[str, str]] = {
     "5klqvwuBHYwcS99jLmDR": {
@@ -202,24 +207,80 @@ def verify_v2_session_token(token: str, expected_device_id: str = "") -> dict | 
         return None
 
 
+def sign_resynth_token(license_key: str, email: str, request_id: str, ttl_seconds: int = 60) -> str:
+    exp = int(time.time()) + ttl_seconds
+    nonce = uuid.uuid4().hex[:12]
+    payload = f"{license_key}|{email}|{request_id}|{exp}|{nonce}".encode("utf-8")
+    sig = hmac.new(SESSION_SIGNING_SECRET.encode("utf-8"), payload, hashlib.sha256).hexdigest()
+    raw = f"{license_key}|{email}|{request_id}|{exp}|{nonce}|{sig}".encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii")
+
+
+def consume_resynth_token(token: str, expected_license_key: str, expected_email: str) -> bool:
+    try:
+        decoded = base64.urlsafe_b64decode(token.strip().encode("ascii")).decode("utf-8")
+        parts = decoded.split("|")
+        if len(parts) != 6:
+            return False
+        lk, email, req_id, exp_str, nonce, sig = parts
+        now_ts = int(time.time())
+        if int(exp_str) < now_ts:
+            return False
+        expected_sig = hmac.new(
+            SESSION_SIGNING_SECRET.encode("utf-8"),
+            f"{lk}|{email}|{req_id}|{exp_str}|{nonce}".encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+        if not hmac.compare_digest(sig, expected_sig):
+            return False
+        if lk != expected_license_key or (email or "").lower() != (expected_email or "").lower():
+            return False
+        if token in USED_RESYNTH_TOKENS:
+            return False
+        USED_RESYNTH_TOKENS[token] = float(exp_str)
+        while len(USED_RESYNTH_TOKENS) > MAX_USED_RESYNTH_ITEMS:
+            USED_RESYNTH_TOKENS.popitem(last=False)
+        return True
+    except Exception:
+        return False
+
+
+def _get_client_ip(request: Request) -> str:
+    xff = request.headers.get("x-forwarded-for", "").strip()
+    if xff:
+        parts = [p.strip() for p in xff.split(",") if p.strip()]
+        if parts:
+            return parts[-1]
+    return request.client.host if request.client else "unknown"
+
+
 def check_ip_rate_limit(request: Request, max_per_min: int = 40):
-    ip = request.client.host if request.client else "unknown"
+    ip = _get_client_ip(request)
     now = time.monotonic()
     hits = [t for t in IP_RATE_LIMIT.get(ip, []) if now - t < 60.0]
     if len(hits) >= max_per_min:
         raise HTTPException(status_code=429, detail="Too many requests from this IP. Slow down.")
     hits.append(now)
     IP_RATE_LIMIT[ip] = hits
+    if len(IP_RATE_LIMIT) > 4000:
+        stale_ips = [k for k, v in IP_RATE_LIMIT.items() if not v or now - v[-1] >= 60.0]
+        for k in stale_ips:
+            IP_RATE_LIMIT.pop(k, None)
 
 
-def check_rate_limit(license_key: str, is_proactive_event: bool = False):
+def check_rate_limit(license_key: str, is_proactive_event: bool = False, bucket: str = "voice"):
     if is_proactive_event:
         return
     now = time.monotonic()
-    last = USER_LAST_CALL.get(license_key, 0.0)
+    rl_key = f"{bucket}:{license_key}"
+    last = USER_LAST_CALL.get(rl_key, 0.0)
     if now - last < 0.8:
         raise HTTPException(status_code=429, detail="Radio channel busy, wait a second before transmitting.")
-    USER_LAST_CALL[license_key] = now
+    USER_LAST_CALL[rl_key] = now
+    if len(USER_LAST_CALL) > 4000:
+        stale_keys = [k for k, ts in USER_LAST_CALL.items() if now - ts >= 300.0]
+        for k in stale_keys:
+            USER_LAST_CALL.pop(k, None)
 
 
 async def verify_bearer_license(
@@ -268,29 +329,91 @@ async def verify_bearer_license(
             "device_id": dev_id,
         }
         LICENSE_CACHE[cache_key] = (now + LICENSE_CACHE_TTL, auth_obj)
+        if len(LICENSE_CACHE) > 4000:
+            expired = [k for k, (exp_t, _) in LICENSE_CACHE.items() if now >= exp_t]
+            for k in expired:
+                LICENSE_CACHE.pop(k, None)
         return auth_obj
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=403, detail=f"License verification failed: {str(e)}")
+        raise HTTPException(status_code=503, detail=f"Verification service temporarily unavailable: {str(e)}")
 
 
-async def deduct_credit_atomic_async(user_email: str, license_key: str, device_id: str = "") -> int:
-    def _rpc_deduct():
-        res = supabase.rpc("deduct_user_credit_atomic", {"p_email": user_email}).execute()
-        return int(res.data) if res and res.data is not None else -1
+def _update_license_cache_credits(license_key: str, device_id: str, new_credits: int) -> None:
+    cache_key = f"{license_key}:{(device_id or '').strip()}"
+    if cache_key in LICENSE_CACHE:
+        exp, info = LICENSE_CACHE[cache_key]
+        info["credits"] = max(0, int(new_credits))
+        LICENSE_CACHE[cache_key] = (exp, info)
+
+
+async def reserve_credit_atomic_async(
+    user_email: str,
+    license_key: str,
+    device_id: str = "",
+    request_id: str = "",
+) -> int:
+    req_id = (request_id or "").strip() or str(uuid.uuid4())
+
+    def _rpc_reserve():
+        try:
+            res = supabase.rpc(
+                "reserve_credit_atomic",
+                {"p_email": user_email, "p_request_id": req_id},
+            ).execute()
+            return int(res.data) if res and res.data is not None else -1
+        except Exception as exc:
+            err_s = str(exc)
+            if "reserve_credit_atomic" in err_s or "PGRST202" in err_s:
+                res2 = supabase.rpc("deduct_user_credit_atomic", {"p_email": user_email}).execute()
+                return int(res2.data) if res2 and res2.data is not None else -1
+            raise
 
     try:
-        remaining = await asyncio.to_thread(_rpc_deduct)
-        cache_key = f"{license_key}:{device_id.strip()}"
-        if cache_key in LICENSE_CACHE:
-            exp, info = LICENSE_CACHE[cache_key]
-            info["credits"] = max(0, remaining) if remaining >= 0 else 0
-            LICENSE_CACHE[cache_key] = (exp, info)
-        return remaining
+        remaining = await asyncio.to_thread(_rpc_reserve)
     except Exception as e:
-        print(f"[ATOMIC CREDIT DEDUCT ERROR]: {e}")
-        return -1
+        print(f"[ATOMIC CREDIT RESERVE ERROR]: {e}")
+        raise HTTPException(status_code=503, detail="Credit verification service temporarily unavailable. Please retry.")
+
+    if remaining >= 0:
+        _update_license_cache_credits(license_key, device_id, remaining)
+    else:
+        _update_license_cache_credits(license_key, device_id, 0)
+    return remaining
+
+
+async def refund_credit_once_async(
+    user_email: str,
+    license_key: str,
+    device_id: str = "",
+    request_id: str = "",
+) -> None:
+    req_id = (request_id or "").strip()
+
+    def _rpc_refund():
+        try:
+            res = supabase.rpc(
+                "refund_credit_once",
+                {"p_email": user_email, "p_request_id": req_id},
+            ).execute()
+            return int(res.data) if res and res.data is not None else None
+        except Exception as exc:
+            err_s = str(exc)
+            if "refund_credit_once" in err_s or "PGRST202" in err_s:
+                supabase.rpc("add_user_credits_secure", {"p_email": user_email, "p_amount": 1}).execute()
+                return None
+            raise
+
+    try:
+        new_bal = await asyncio.to_thread(_rpc_refund)
+        if new_bal is not None:
+            _update_license_cache_credits(license_key, device_id, new_bal)
+        else:
+            cache_key = f"{license_key}:{(device_id or '').strip()}"
+            LICENSE_CACHE.pop(cache_key, None)
+    except Exception as e:
+        print(f"[CREDIT REFUND ERROR]: {e}")
 
 
 def needs_live_search(text: str) -> bool:
@@ -642,6 +765,9 @@ async def v2_get_user_purchased_scenarios(
     x_device_id: str = Header(None),
 ):
     """Derives user_email strictly from verified license key (prevents email enumeration)."""
+    if not x_device_id or not x_device_id.strip():
+        raise HTTPException(status_code=400, detail="Missing X-Device-ID hardware identifier")
+
     user_auth = await verify_bearer_license(authorization, x_device_id=x_device_id)
     user_email = user_auth["email"]
 
@@ -657,12 +783,17 @@ async def v2_get_user_purchased_scenarios(
 
 @app.post("/v2/voice-turn-audio")
 async def v2_single_hop_voice_turn_audio(
+    request: Request,
     file: UploadFile = File(...),
     context_json: str = Form(...),
     authorization: str = Header(None),
     x_device_id: str = Header(None),
+    x_request_id: str = Header(None),
 ):
-    """Single-hop v2 PTT: Audio -> Gemini 4 Hydrogen -> Gemini 3.8 Flash-Lite TTS -> MP3 + atomic 1-credit debit."""
+    """Single-hop v2 PTT: Audio -> Gemini 4 Hydrogen -> Gemini 3.8 Flash-Lite TTS -> MP3 + pre-synthesis atomic 1-credit reserve."""
+    if not x_device_id or not x_device_id.strip():
+        raise HTTPException(status_code=400, detail="Missing X-Device-ID hardware identifier")
+
     user_auth = await verify_bearer_license(authorization, x_device_id=x_device_id)
     check_rate_limit(user_auth["license_key"])
 
@@ -675,6 +806,21 @@ async def v2_single_hop_voice_turn_audio(
         raise HTTPException(status_code=400, detail="Invalid context_json")
 
     audio_bytes = await file.read()
+    if not audio_bytes:
+        raise HTTPException(status_code=400, detail="Empty audio upload")
+    if len(audio_bytes) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="Audio payload too large")
+
+    req_id = (x_request_id or "").strip() or str(uuid.uuid4())
+    remaining = await reserve_credit_atomic_async(
+        user_auth["email"],
+        user_auth["license_key"],
+        user_auth.get("device_id", ""),
+        request_id=req_id,
+    )
+    if remaining < 0:
+        raise HTTPException(status_code=402, detail="Insufficient credits. Please top-up on TufTactics portal.")
+
     role = str(ctx.get("role", "guard"))
     lp_name = str(ctx.get("lp_name") or "Loco Pilot")
     train_name = str(ctx.get("train_name") or "Assigned Train")
@@ -729,25 +875,42 @@ AUDIO TURN OUTPUT FORMAT:
             lang_hint=selected_language
         )
 
-        remaining = await deduct_credit_atomic_async(
-            user_auth["email"],
-            user_auth["license_key"],
-            user_auth.get("device_id", "")
-        )
-        rem_val = max(0, remaining) if remaining >= 0 else max(0, user_auth["credits"] - 1)
+        if await request.is_disconnected():
+            await refund_credit_once_async(
+                user_auth["email"],
+                user_auth["license_key"],
+                user_auth.get("device_id", ""),
+                request_id=req_id,
+            )
+            raise HTTPException(status_code=499, detail="Client disconnected before audio delivery")
 
+        resynth_tok = sign_resynth_token(user_auth["license_key"], user_auth["email"], req_id)
         return Response(
             content=mp3_bytes,
             media_type="audio/mpeg",
             headers={
                 "X-User-Text": quote(user_text[:300]),
                 "X-Reply-Text": quote(cleaned[:600]),
-                "X-Remaining-Credits": str(rem_val),
+                "X-Remaining-Credits": str(max(0, remaining)),
+                "X-Guardrail-Resynth-Token": resynth_tok,
             }
         )
-    except HTTPException:
+    except HTTPException as exc:
+        if exc.status_code != 499:
+            await refund_credit_once_async(
+                user_auth["email"],
+                user_auth["license_key"],
+                user_auth.get("device_id", ""),
+                request_id=req_id,
+            )
         raise
     except Exception as e:
+        await refund_credit_once_async(
+            user_auth["email"],
+            user_auth["license_key"],
+            user_auth.get("device_id", ""),
+            request_id=req_id,
+        )
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=f"Single-hop voice turn failed: {str(e)}")
 
@@ -775,6 +938,10 @@ async def unified_voice_turn(
         raise HTTPException(status_code=400, detail="Invalid context_json")
 
     audio_bytes = await file.read()
+    if not audio_bytes:
+        raise HTTPException(status_code=400, detail="Empty audio upload")
+    if len(audio_bytes) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="Audio payload too large")
     role = str(ctx.get("role", "guard"))
     lp_name = str(ctx.get("lp_name") or "Loco Pilot")
     train_name = str(ctx.get("train_name") or "Assigned Train")
@@ -846,6 +1013,10 @@ async def transcribe_audio_from_client(
 
     try:
         audio_bytes = await file.read()
+        if not audio_bytes:
+            raise HTTPException(status_code=400, detail="Empty audio upload")
+        if len(audio_bytes) > MAX_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail="Audio payload too large")
         stt_contents = [
             types.Part.from_bytes(data=audio_bytes, mime_type="audio/wav"),
             "Listen to this walkie-talkie transmission from a Loco Pilot. Transcribe the exact words spoken in original script or phonetics. Output ONLY transcribed text."
@@ -853,6 +1024,8 @@ async def transcribe_audio_from_client(
         stt_response = await call_gemini_with_fallback(contents=stt_contents, use_search=False)
         transcribed_text = stt_response.text.strip() if stt_response.text else "Signal status check."
         return {"text": transcribed_text}
+    except HTTPException:
+        raise
     except Exception as e:
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=f"STT Transcription failed: {str(e)}")
@@ -869,6 +1042,11 @@ async def generate_role_chat_response(
     if authorization:
         user_auth = await verify_bearer_license(authorization, x_device_id=x_device_id)
         lk = user_auth["license_key"]
+        if user_auth["credits"] <= 0:
+            raise HTTPException(status_code=402, detail="Insufficient credits. Please top-up on TufTactics portal.")
+        extra_pre = payload.model_extra or {}
+        tele_pre = extra_pre.get("telemetry") or {}
+        check_rate_limit(lk, is_proactive_event=bool(tele_pre.get("event_type")), bucket="chat")
     else:
         # Legacy v1 headerless tolerance with IP anti-abuse rate limit
         check_ip_rate_limit(request, max_per_min=35)
@@ -876,7 +1054,8 @@ async def generate_role_chat_response(
     try:
         extra = payload.model_extra or {}
         telemetry = extra.get("telemetry") or {}
-        detected_gender = detect_gender_from_data(payload.gender, payload.speech_text, extra, lk)
+        safe_speech = (payload.speech_text or "")[:MAX_SPEECH_CHARS]
+        detected_gender = detect_gender_from_data(payload.gender, safe_speech, extra, lk)
         if lk and detected_gender:
             USER_LAST_GENDER[lk] = detected_gender
 
@@ -894,8 +1073,8 @@ async def generate_role_chat_response(
             extra_ctx=extra,
         )
 
-        user_msg = f"Loco Pilot {payload.lp_name}: {payload.speech_text}"
-        use_search = needs_live_search(payload.speech_text) and not telemetry.get("event_type")
+        user_msg = f"Loco Pilot {payload.lp_name}: {safe_speech}"
+        use_search = needs_live_search(safe_speech) and not telemetry.get("event_type")
 
         response = await call_gemini_with_fallback(
             contents=user_msg,
@@ -909,6 +1088,8 @@ async def generate_role_chat_response(
         cleaned = re.sub(r"\s+", " ", cleaned).strip()
 
         return {"reply": cleaned}
+    except HTTPException:
+        raise
     except Exception as e:
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=f"Chat generation failed: {str(e)}")
@@ -916,36 +1097,63 @@ async def generate_role_chat_response(
 
 @app.post("/generate-voice")
 async def generate_voice_assistant_response(
+    request: Request,
     payload: VoiceRequest,
     authorization: str = Header(None),
     x_device_id: str = Header(None),
+    x_request_id: str = Header(None),
+    x_resynth_token: str = Header(None),
 ):
     user_auth = await verify_bearer_license(authorization, x_device_id=x_device_id)
     user_email = user_auth["email"]
     credits = user_auth["credits"]
     license_key = user_auth["license_key"]
+    device_id = user_auth.get("device_id", "")
 
-    if credits <= 0:
-        raise HTTPException(status_code=402, detail="Insufficient credits. Please top-up on TufTactics hub.")
+    is_guardrail_resynth = bool(
+        x_resynth_token and consume_resynth_token(x_resynth_token, license_key, user_email)
+    )
+
+    req_id = ""
+    if is_guardrail_resynth:
+        remaining = max(0, credits)
+    else:
+        if credits <= 0:
+            raise HTTPException(status_code=402, detail="Insufficient credits. Please top-up on TufTactics hub.")
+        req_id = (x_request_id or "").strip() or str(uuid.uuid4())
+        remaining = await reserve_credit_atomic_async(user_email, license_key, device_id, request_id=req_id)
+        if remaining < 0:
+            raise HTTPException(status_code=402, detail="Insufficient credits. Please top-up on TufTactics hub.")
 
     profile = resolve_voice_profile(payload.voice_id, payload.role, payload.gender)
     USER_LAST_GENDER[license_key] = profile["gender"]
 
     cached_tone = payload.emotion.strip() or USER_LAST_TONE.pop(license_key, "")
-    mp3_bytes = await synthesize_tts_mp3_with_fallback(
-        text=payload.text,
-        profile=profile,
-        tone_hint=cached_tone,
-        lang_hint=payload.selected_language
-    )
+    try:
+        mp3_bytes = await synthesize_tts_mp3_with_fallback(
+            text=payload.text,
+            profile=profile,
+            tone_hint=cached_tone,
+            lang_hint=payload.selected_language
+        )
 
-    remaining = await deduct_credit_atomic_async(user_email, license_key, user_auth.get("device_id", ""))
-    rem_val = max(0, remaining) if remaining >= 0 else max(0, credits - 1)
+        if await request.is_disconnected():
+            if not is_guardrail_resynth:
+                await refund_credit_once_async(user_email, license_key, device_id, request_id=req_id)
+            raise HTTPException(status_code=499, detail="Client disconnected before audio delivery")
+    except HTTPException as exc:
+        if not is_guardrail_resynth and exc.status_code != 499:
+            await refund_credit_once_async(user_email, license_key, device_id, request_id=req_id)
+        raise
+    except Exception as e:
+        if not is_guardrail_resynth:
+            await refund_credit_once_async(user_email, license_key, device_id, request_id=req_id)
+        raise HTTPException(status_code=500, detail=f"Voice synthesis failed: {str(e)}")
 
     return Response(
         content=mp3_bytes,
         media_type="audio/mpeg",
-        headers={"X-Remaining-Credits": str(rem_val)}
+        headers={"X-Remaining-Credits": str(max(0, remaining))}
     )
 
 
