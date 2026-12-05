@@ -1291,6 +1291,18 @@ def _build_diag_headers(llm_diag: dict, tts_diag: dict) -> dict[str, str]:
     return out
 
 
+_ROLE_TTS_STYLE_PRESETS: dict[tuple[str, str], str] = {
+    ("guard", "female"): "warm, cheerful young Indian woman",
+    ("station_master", "female"): "bright, poised young Indian woman",
+    ("ttr", "female"): "friendly, lively young Indian woman",
+    ("alp", "female"): "energetic, bright young Indian woman",
+    ("guard", "male"): "calm, seasoned Indian man",
+    ("station_master", "male"): "firm, seasoned Indian man",
+    ("ttr", "male"): "warm, brisk Indian man",
+    ("alp", "male"): "energetic, young Indian man",
+}
+
+
 async def synthesize_tts_mp3_with_fallback(
     text: str,
     profile: dict[str, str],
@@ -1302,10 +1314,15 @@ async def synthesize_tts_mp3_with_fallback(
     tts_text = _clamp_reply_for_tts(text, max_sentences=2, max_chars=200, allow_lyrics=allow_lyrics)
     if not tts_text:
         tts_text = "Radio signal acknowledged."
-    # Pass ONLY pure spoken dialogue text to Gemini TTS (zero prompt/instruction/style text in contents
-    # so the TTS model can never speak system/style instructions aloud).
-    tts_input = tts_text
-    cache_key = (profile["gemini_voice"], re.sub(r"\s+", " ", tts_text.strip().lower()), "pure")
+
+    role_l = str(profile.get("role") or "guard").strip().lower()
+    gender_l = str(profile.get("gender") or "male").strip().lower()
+    style_preset = _ROLE_TTS_STYLE_PRESETS.get((role_l, gender_l), "warm, natural Indian crew member")
+    clean_tone = re.sub(r"[^A-Za-z0-9 ,\-]", "", str(tone_hint or "")).strip(" ,-")[:45]
+    mood_clause = f", {clean_tone}" if clean_tone else ""
+    # Concise Gemini TTS "Say ...:" directive avoids robotic flat first turns without multi-clause essays
+    styled_tts_input = f"Say warmly like a {style_preset}{mood_clause}:\n{tts_text}"
+    cache_key = (profile["gemini_voice"], re.sub(r"\s+", " ", tts_text.strip().lower()), style_preset)
 
     if len(tts_text) <= 95 and cache_key in TTS_AUDIO_CACHE:
         TTS_AUDIO_CACHE.move_to_end(cache_key)
@@ -1328,6 +1345,7 @@ async def synthesize_tts_mp3_with_fallback(
 
     tts_config = types.GenerateContentConfig(
         response_modalities=["AUDIO"],
+        temperature=0.85,
         speech_config=types.SpeechConfig(
             voice_config=types.VoiceConfig(
                 prebuilt_voice_config=types.PrebuiltVoiceConfig(
@@ -1363,6 +1381,7 @@ async def synthesize_tts_mp3_with_fallback(
     t_all0 = time.perf_counter()
     last_err: Exception | None = None
 
+    use_bare_fallback_text = False
     try:
         for tier_label, tts_model in gemini_tiers:
             cd_reason = _get_tts_cooldown_reason(tts_model)
@@ -1370,12 +1389,13 @@ async def synthesize_tts_mp3_with_fallback(
                 attempted.append({"tier": tier_label, "model": tts_model, "status": "skipped_cooldown", "reason": cd_reason, "latency_ms": 0})
                 continue
 
+            prompt_for_tier = tts_text if use_bare_fallback_text else styled_tts_input
             t_m0 = time.perf_counter()
             try:
                 tts_resp = await asyncio.wait_for(
                     tts_client.aio.models.generate_content(
                         model=tts_model,
-                        contents=tts_input,
+                        contents=prompt_for_tier,
                         config=tts_config,
                     ),
                     timeout=TTS_GEMINI_TIMEOUT_S,
@@ -1391,7 +1411,8 @@ async def synthesize_tts_mp3_with_fallback(
                     best_mp3, best_dur_s, best_tier, best_model = cand_mp3, cand_dur, tier_label, tts_model
                     attempted.append({"tier": tier_label, "model": tts_model, "status": "ok", "reason": "", "latency_ms": lat_ms})
                     break
-                # Bloated duration -> record and immediately try next tier
+                # Bloated duration (e.g. model read style line aloud) -> retry next tier with pure bare text
+                use_bare_fallback_text = True
                 bloat_reason = f"bloated_dur({cand_dur:.2f}s>{max_normal_s:.2f}s)"
                 if cand_dur < best_dur_s:
                     best_mp3, best_dur_s, best_tier, best_model = cand_mp3, cand_dur, tier_label, tts_model
@@ -1986,6 +2007,15 @@ async def add_user_credits_api(payload: TopupRequest, x_admin_secret: str = Head
         return {"status": "success", "message": f"Successfully added {payload.credits_to_add} credits for {payload.email}"}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to add credits: {str(e)}")
+
+
+@app.on_event("startup")
+async def _warmup_tts_connections():
+    """Pre-warm Cloud TTS HTTP client & voice presets so turn #1 matches subsequent turns."""
+    try:
+        _get_cloud_tts_http()
+    except Exception:
+        pass
 
 
 @app.get("/")
